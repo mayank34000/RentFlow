@@ -162,6 +162,7 @@ export default function BookingHistory() {
     });
 
     const navigate = useNavigate();
+    const [openingChatId, setOpeningChatId] = useState(null);
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -312,6 +313,25 @@ export default function BookingHistory() {
         setViewMode(mode);
         setCurrentFilter('All');
         loadData(mode);
+    };
+
+    const openBookingChat = async (bookingId) => {
+        setOpeningChatId(bookingId);
+        setActionError(prev => ({ ...prev, [bookingId]: '' }));
+        try {
+            const { data } = await apiRequest('/api/chat/conversations', {
+                method: 'POST',
+                body: { bookingId }
+            });
+            if (!data?.success || !data.data?._id) {
+                throw new Error(data?.message || 'Could not open this conversation.');
+            }
+            navigate(`/chat?conversation=${encodeURIComponent(data.data._id)}`);
+        } catch (err) {
+            setActionError(prev => ({ ...prev, [bookingId]: err.message || 'Could not open this conversation.' }));
+        } finally {
+            setOpeningChatId(null);
+        }
     };
 
     const handleCancelBooking = async (bookingId) => {
@@ -926,6 +946,17 @@ export default function BookingHistory() {
                                         <div className="order-actions" style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end' }}>
                                             <div className="order-price">₹{item.grandTotal.toLocaleString('en-IN')}</div>
                                             
+                                            {!['Cancelled', 'Rejected'].includes(item.status) && (
+                                                <button
+                                                    type="button"
+                                                    className="btn-receipt"
+                                                    disabled={openingChatId !== null || actionLoading[item.id]}
+                                                    onClick={() => openBookingChat(item.id)}
+                                                >
+                                                    {openingChatId === item.id ? 'Opening chat…' : viewMode === 'borrowing' ? 'Message lender' : 'Message renter'}
+                                                </button>
+                                            )}
+
                                             {/* Actions for Borrower */}
                                             {viewMode === 'borrowing' && (
                                                 <>

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Link } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import { io } from 'socket.io-client';
 import '../../css/index.css';
 import './styles/chat.css';
@@ -24,7 +24,10 @@ export default function Chat() {
     // ── Chat API & Socket state ───────────────────────────────────────────────
     const [socket, setSocket] = useState(null);
     const [conversations, setConversations] = useState([]);
-    const [activeConversation, setActiveConversation] = useState(null);
+    const [searchParams, setSearchParams] = useSearchParams();
+    const requestedId = searchParams.get('conversation');
+    const activeConversation = conversations.find(conv => conv._id === requestedId);
+    const activeId = activeConversation?._id;
     const [messages, setMessages] = useState([]);
     const [inputText, setInputText] = useState('');
 
@@ -106,7 +109,17 @@ export default function Chat() {
         });
 
         newSocket.on('connect', () => {
-            console.log('Chat socket connected:', newSocket.id);
+            if (!activeId) return;
+            newSocket.emit('join_conversation', { conversationId: activeId }, joined => {
+                if (!joined?.success) return;
+                newSocket.emit('mark_read', { conversationId: activeId }, result => {
+                    if (result?.success) {
+                        setConversations(prev => prev.map(conv =>
+                            conv._id === activeId ? { ...conv, unreadCount: 0 } : conv
+                        ));
+                    }
+                });
+            });
         });
 
         newSocket.on('connect_error', (err) => {
@@ -125,8 +138,8 @@ export default function Chat() {
             });
 
             // Auto-mark as read if we are looking at this conversation
-            if (activeConversation && payload.conversation === activeConversation._id) {
-                newSocket.emit('mark_read', { conversationId: activeConversation._id });
+            if (activeId && payload.conversation === activeId) {
+                newSocket.emit('mark_read', { conversationId: activeId });
             } else {
                 // Update unread count on sidebar
                 setConversations(prev => prev.map(c =>
@@ -164,7 +177,7 @@ export default function Chat() {
         return () => {
             newSocket.disconnect();
         };
-    }, [currentUserId, activeConversation]);
+    }, [currentUserId, activeId]);
 
     // Poll for new messages if socket is not connected (e.g. serverless environment)
     useEffect(() => {
@@ -196,31 +209,22 @@ export default function Chat() {
 
     // ── Conversation selection ────────────────────────────────────────────────
 
-    const selectConversation = async (conv) => {
-        setActiveConversation(conv);
-        setMessages([]); // clear while loading
+    useEffect(() => {
+        setMessages([]);
+        if (!activeId) return;
 
-        try {
-            const { data: responseData } = await apiRequest(`/api/chat/conversations/${conv._id}/messages`);
-            if (responseData?.success) {
-                setMessages(responseData.data);
+        let selected = true;
+        const loadMessages = async () => {
+            try {
+                const { data } = await apiRequest(`/api/chat/conversations/${activeId}/messages`);
+                if (selected && data?.success) setMessages(data.data);
+            } catch (err) {
+                if (selected) console.error('Failed to load messages:', err);
             }
-        } catch (err) {
-            console.error('Failed to load messages:', err);
-        }
-
-        // Join room & mark read
-        if (socket) {
-            socket.emit('join_conversation', { conversationId: conv._id });
-            if (conv.unreadCount > 0) {
-                socket.emit('mark_read', { conversationId: conv._id });
-                // Reset local unread count
-                setConversations(prev => prev.map(c =>
-                    c._id === conv._id ? { ...c, unreadCount: 0 } : c
-                ));
-            }
-        }
-    };
+        };
+        loadMessages();
+        return () => { selected = false; };
+    }, [activeId]);
 
     // ── Sending & Typing ──────────────────────────────────────────────────────
 
@@ -326,7 +330,7 @@ export default function Chat() {
                                         <li
                                             key={conv._id}
                                             className={`conversation-item ${activeConversation?._id === conv._id ? 'active' : ''}`}
-                                            onClick={() => selectConversation(conv)}
+                                            onClick={() => setSearchParams({ conversation: conv._id }, { replace: true })}
                                         >
                                             <div className="conversation-avatar">{initials}</div>
                                             <div className="conversation-details">
@@ -406,7 +410,9 @@ export default function Chat() {
                                 <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
                             </svg>
                             <h3>Your Messages</h3>
-                            <p>Select a conversation from the sidebar to start chatting.</p>
+                            <p>{requestedId && !loading && !error
+                                ? 'This conversation is unavailable. Select another conversation from the sidebar.'
+                                : 'Select a conversation from the sidebar to start chatting.'}</p>
                         </div>
                     )}
                 </div>
