@@ -5,27 +5,12 @@ import '../../css/index.css';
 import './styles/chat.css';
 import { useTheme, useScrollHide } from './useNavbarBehavior';
 import Navbar from './components/Navbar';
+import { useChatMessages, useMessageDraft } from './useChatMessages';
 import { apiRequest, API_URL } from './services/api';
 
 // ============================================================================
 // CHAT UI COMPONENT
 // ============================================================================
-
-const emptyMessages = [];
-
-function mergeMessages(current, incoming) {
-    const byId = new Map(current.map(message => [message._id, message]));
-    let changed = false;
-    for (const message of incoming) {
-        const existing = byId.get(message._id);
-        if (!existing || (message.readAt && !existing.readAt)) {
-            byId.set(message._id, message);
-            changed = true;
-        }
-    }
-    if (!changed) return current;
-    return Array.from(byId.values()).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-}
 
 export default function Chat() {
     // ── Shared navbar hooks ───────────────────────────────────────────────────
@@ -44,18 +29,9 @@ export default function Chat() {
     const requestedId = searchParams.get('conversation');
     const activeConversation = conversations.find(conv => conv._id === requestedId);
     const activeId = activeConversation?._id;
-    const [history, setHistory] = useState({});
-    const messages = history[activeId] || emptyMessages;
+    const { messages, addMessages, setHistory } = useChatMessages(activeId);
+    const { draft: inputText, setDraft: setInputText, sendDraft, sending, sendError } = useMessageDraft(activeId);
     const receivedIds = useRef(new Set());
-
-    function addMessages(conversationId, incoming) {
-        setHistory(prev => {
-            const current = prev[conversationId] || emptyMessages;
-            const updated = mergeMessages(current, incoming);
-            return current === updated ? prev : { ...prev, [conversationId]: updated };
-        });
-    }
-    const [inputText, setInputText] = useState('');
 
     // ── UI states ─────────────────────────────────────────────────────────────
     const [loading, setLoading] = useState(true);
@@ -305,39 +281,31 @@ export default function Chat() {
 
     const sendMessage = async (e) => {
         e.preventDefault();
-        const text = inputText.trim();
-        if (!text || !activeConversation || !canSend) return;
+        if (!canSend) return;
 
-        if (socket?.connected) {
-            if (!roomReady || socket.id !== connectionId) return;
-            socket.emit('send_message', { conversationId: activeConversation._id, text }, (response) => {
-                if (!response.success) {
-                    alert('Failed to send message: ' + (response.message || 'Unknown error'));
-                }
-            });
-        } else if (httpFallback) {
-            // Graceful HTTP REST fallback for serverless / disconnected socket environments
-            try {
-                const { data: responseData } = await apiRequest(`/api/chat/conversations/${activeConversation._id}/messages`, {
-                    method: 'POST',
-                    body: { text }
-                });
-                if (responseData?.success && responseData?.data) {
-                    addMessages(activeId, [responseData.data]);
-                }
-            } catch (err) {
-                alert('Failed to send message: ' + (err.message || 'Unknown error'));
-            }
-        } else {
-            return;
-        }
-
-        setInputText('');
         if (typingTimeoutRef.current && socket?.connected) {
             clearTimeout(typingTimeoutRef.current);
             typingTimeoutRef.current = null;
             socket.emit('typing_stop', { conversationId: activeConversation._id });
         }
+
+        await sendDraft(async payload => {
+            if (socket?.connected) {
+                if (!roomReady || socket.id !== connectionId) throw new Error('Wait for the chat to reconnect.');
+                return socket.timeout(10000).emitWithAck('send_message', { conversationId: activeId, ...payload });
+            }
+            if (!httpFallback) throw new Error('Wait for the chat to reconnect.');
+            const { data } = await apiRequest(`/api/chat/conversations/${activeId}/messages`, {
+                method: 'POST', body: payload
+            });
+            return data;
+        }, saved => {
+            addMessages(activeId, [saved]);
+            setConversations(prev => prev.map(conv =>
+                conv._id === activeId && (!conv.lastMessageAt || saved.createdAt >= conv.lastMessageAt)
+                    ? { ...conv, lastMessage: saved, lastMessageAt: saved.createdAt } : conv
+            ));
+        });
     };
 
     // ── Derived display values ────────────────────────────────────────────────
@@ -455,6 +423,7 @@ export default function Chat() {
                                         )}
                                     </div>
                                 )}
+                                {sendError && <div role="alert">{sendError}</div>}
                                 <form className="chat-input-form" onSubmit={sendMessage}>
                                     <input
                                         type="text"
@@ -463,7 +432,7 @@ export default function Chat() {
                                         value={inputText}
                                         onChange={handleTextChange}
                                     />
-                                    <button type="submit" className="btn-send" disabled={!inputText.trim() || !canSend}>
+                                    <button type="submit" className="btn-send" disabled={!inputText.trim() || !canSend || sending}>
                                         Send
                                     </button>
                                 </form>

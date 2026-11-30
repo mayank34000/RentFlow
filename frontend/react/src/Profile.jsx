@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { apiRequest } from './services/api';
+import { apiRequest, API_URL } from './services/api';
+import { io } from 'socket.io-client';
+import { useChatMessages, useMessageDraft } from './useChatMessages';
 import "./styles/profile.css";
 /* ---------- Icons ---------- */
 const Icon = ({ children }) => (
@@ -125,6 +127,7 @@ const VISIT_TEMPLATE = "Hi! I'd like to schedule a visit to see this property. I
 
 const getConvId = (conv) => conv?.id || conv?._id;
 const convTitle = (conv) => conv?.title || conv?.listing?.title || conv?.otherUser?.name || 'Conversation';
+const previewText = conv => typeof conv.lastMessage === 'string' ? conv.lastMessage : conv.lastMessage?.text || '';
 const convImage = (conv) => conv?.image || conv?.listing?.image || '';
 const isSupportConv = (conv) => conv?.type === 'support' || conv?.kind === 'support';
 
@@ -290,10 +293,9 @@ const Profile = () => {
     const [chatOpen, setChatOpen] = useState(false); // small screens: show the chat pane
     const [chatTab, setChatTab] = useState('all'); // 'all' | 'unread' | 'archived'
     const [chatSearch, setChatSearch] = useState('');
-    const [messages, setMessages] = useState([]);
+    const { messages, addMessages } = useChatMessages(activeId);
     const [threadLoading, setThreadLoading] = useState(false);
-    const [draft, setDraft] = useState('');
-    const [sending, setSending] = useState(false);
+    const { draft, setDraft, sendDraft, sending, sendError } = useMessageDraft(activeId);
     const [emojiOpen, setEmojiOpen] = useState(false);
     const [chatMenuOpen, setChatMenuOpen] = useState(false);
     const [reportOpen, setReportOpen] = useState(false);
@@ -351,8 +353,6 @@ const Profile = () => {
 
     /* Open conversation: load messages, mark as read, then poll for new ones */
     useEffect(() => {
-        setMessages([]);
-
         if (!isMessages || !userReady || !activeId) return undefined;
 
         let cancelled = false;
@@ -367,8 +367,7 @@ const Profile = () => {
 
                 const list = response.data.data || [];
 
-                // Keep messages that are still being sent
-                setMessages((prev) => [...list, ...prev.filter((m) => m.pending)]);
+                addMessages(activeId, list);
 
                 if (initial) {
                     apiRequest(`/api/chat/conversations/${activeId}/read`, { method: 'PUT' })
@@ -395,6 +394,21 @@ const Profile = () => {
             clearInterval(timer);
         };
     }, [isMessages, userReady, activeId]);
+
+    // The authenticated socket receives saved messages for this user's inbox.
+    // Keep polling as a fallback when live delivery is unavailable.
+    useEffect(() => {
+        if (!isMessages || !userReady) return;
+        const client = io(API_URL || window.location.origin, { auth: { token: localStorage.getItem('token') } });
+        client.on('message', saved => {
+            addMessages(saved.conversation, [saved]);
+            setConversations(prev => prev.map(conv =>
+                getConvId(conv) === saved.conversation && (!conv.lastMessageAt || saved.createdAt >= conv.lastMessageAt)
+                    ? { ...conv, lastMessage: saved, lastMessageAt: saved.createdAt } : conv
+            ));
+        });
+        return () => { client.disconnect(); };
+    }, [isMessages, userReady]);
 
     /* Keep the thread scrolled to the newest message */
     useEffect(() => {
@@ -864,7 +878,6 @@ const Profile = () => {
         setChatOpen(true);
         setChatMenuOpen(false);
         setEmojiOpen(false);
-        setDraft('');
     };
 
     const isMineMessage = (msg) => {
@@ -877,43 +890,16 @@ const Profile = () => {
     const handleSendMessage = async (event) => {
         event.preventDefault();
 
-        const text = draft.trim();
-        if (!text || !activeId || sending) return;
-
-        const tempId = `tmp-${Date.now()}`;
-        const sentAt = new Date().toISOString();
-
-        setMessages((prev) => [
-            ...prev,
-            { id: tempId, text, isMine: true, createdAt: sentAt, pending: true },
-        ]);
-        setDraft('');
         setEmojiOpen(false);
-        setSending(true);
-
-        try {
-            // TODO: adjust the endpoint to match your backend
-            const response = await apiRequest(`/api/chat/conversations/${activeId}/messages`, {
-                method: 'POST',
-                body: { text },
+        await sendDraft(async payload => {
+            const { data } = await apiRequest(`/api/chat/conversations/${activeId}/messages`, {
+                method: 'POST', body: payload
             });
-
-            const saved = response?.data?.message || { text, createdAt: sentAt };
-
-            setMessages((prev) =>
-                prev.map((m) =>
-                    m.id === tempId ? { ...saved, id: getConvId(saved) || tempId, isMine: true } : m
-                )
-            );
-
-            updateConversation(activeId, { lastMessage: text, updatedAt: saved.createdAt || sentAt });
-        } catch (err) {
-            setMessages((prev) => prev.filter((m) => m.id !== tempId));
-            setDraft(text);
-            setChatNotice({ type: 'error', text: err.message || 'Message could not be sent.' });
-        } finally {
-            setSending(false);
-        }
+            return data;
+        }, saved => {
+            addMessages(activeId, [saved]);
+            updateConversation(activeId, { lastMessage: saved, lastMessageAt: saved.createdAt });
+        });
     };
 
     const handleToggleArchive = async () => {
@@ -942,7 +928,7 @@ const Profile = () => {
     };
 
     const handleScheduleVisit = () => {
-        setDraft((prev) => prev || VISIT_TEMPLATE);
+        setDraft(draft || VISIT_TEMPLATE);
         setChatOpen(true);
         setTimeout(() => composerRef.current?.focus(), 0);
     };
@@ -1040,7 +1026,7 @@ const Profile = () => {
             })
             .filter((c) =>
                 !query ||
-                [convTitle(c), c.lastMessage, c.otherUser?.name].some((v) =>
+                [convTitle(c), previewText(c), c.otherUser?.name].some((v) =>
                     String(v || '').toLowerCase().includes(query)
                 )
             );
@@ -1134,10 +1120,10 @@ const Profile = () => {
                                     {renderAvatar(conv, 'rf-chat-avatar')}
                                     <span className="rf-chat-item-body">
                                         <strong>{convTitle(conv)}</strong>
-                                        <span className={unread ? 'unread' : ''}>{conv.lastMessage || 'No messages yet'}</span>
+                                        <span className={unread ? 'unread' : ''}>{previewText(conv) || 'No messages yet'}</span>
                                     </span>
                                     <span className="rf-chat-item-meta">
-                                        <time>{formatListTime(conv.updatedAt || conv.lastMessageAt)}</time>
+                                        <time>{formatListTime(conv.lastMessageAt || conv.updatedAt)}</time>
                                         {unread > 0 && <span className="rf-chat-unread">{unread}</span>}
                                     </span>
                                 </button>
@@ -1245,6 +1231,7 @@ const Profile = () => {
                                 })}
                             </div>
 
+                            {sendError && <div className="rf-chat-notice error" role="alert">{sendError}</div>}
                             {chatNotice && (
                                 <div className={`rf-chat-notice ${chatNotice.type === 'ok' ? 'ok' : 'error'}`}>
                                     {chatNotice.text}
@@ -1290,7 +1277,7 @@ const Profile = () => {
                                                     <button
                                                         key={emoji}
                                                         type="button"
-                                                        onClick={() => setDraft((prev) => prev + emoji)}
+                                                        onClick={() => setDraft(draft + emoji)}
                                                     >
                                                         {emoji}
                                                     </button>

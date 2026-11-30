@@ -60,6 +60,7 @@ app.use(cors({ origin: originCallback, credentials: true }));
 const io = new Server(httpServer, {
     cors: { origin: originCallback, methods: ['GET', 'POST'] }
 });
+app.set('io', io);
 require('./sockets/chatSocket')(io);
 
 // Parse incoming JSON request bodies

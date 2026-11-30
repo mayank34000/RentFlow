@@ -4,6 +4,7 @@ const mongoose = require('mongoose');
 const Conversation = require('../models/Conversation');
 const Message = require('../models/Message');
 const Booking = require('../models/Booking');
+const saveChatMessage = require('../utils/saveChatMessage');
 
 exports.getOrCreateConversation = async (req, res) => {
     try {
@@ -296,21 +297,19 @@ exports.sendMessage = async (req, res) => {
             });
         }
 
-        const message = await Message.create({
-            conversation: conversationId,
-            sender: req.user._id,
-            text: text.trim()
-        });
-
-        conversation.lastMessage = message._id;
-        conversation.lastMessageAt = message.createdAt || new Date();
-        await conversation.save();
+        const message = await saveChatMessage(
+            req.app.get('io'), conversation.participants, conversationId,
+            req.user._id, text.trim(), req.body.messageId
+        );
 
         return res.status(201).json({
             success: true,
             message
         });
     } catch (err) {
+        if (err.status === 400 || err.status === 409 || err.name === 'ValidationError') {
+            return res.status(err.status || 400).json({ success: false, message: err.message });
+        }
         return res.status(500).json({
             success: false,
             message: 'Internal server error'
