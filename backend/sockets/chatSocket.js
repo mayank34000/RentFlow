@@ -126,6 +126,8 @@ module.exports = function (io) {
 
         const userId = socket.user._id;
 
+        socket.join(`user:${userId}`);
+
         // Track user's active socket connections
         if (!presenceMap.has(userId)) {
             presenceMap.set(userId, new Set());
@@ -435,8 +437,9 @@ module.exports = function (io) {
                     createdAt: message.createdAt
                 };
 
-                // Send message to everyone in room
-                io.to(room).emit(
+                // Deliver sidebar updates even when a participant has another booking open.
+                const inboxes = conversation.participants.map(id => `user:${id}`);
+                io.to(inboxes).emit(
                     'message',
                     deliveryPayload
                 );

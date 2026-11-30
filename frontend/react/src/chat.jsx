@@ -11,6 +11,22 @@ import { apiRequest, API_URL } from './services/api';
 // CHAT UI COMPONENT
 // ============================================================================
 
+const emptyMessages = [];
+
+function mergeMessages(current, incoming) {
+    const byId = new Map(current.map(message => [message._id, message]));
+    let changed = false;
+    for (const message of incoming) {
+        const existing = byId.get(message._id);
+        if (!existing || (message.readAt && !existing.readAt)) {
+            byId.set(message._id, message);
+            changed = true;
+        }
+    }
+    if (!changed) return current;
+    return Array.from(byId.values()).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+
 export default function Chat() {
     // ── Shared navbar hooks ───────────────────────────────────────────────────
     useTheme();
@@ -28,7 +44,17 @@ export default function Chat() {
     const requestedId = searchParams.get('conversation');
     const activeConversation = conversations.find(conv => conv._id === requestedId);
     const activeId = activeConversation?._id;
-    const [messages, setMessages] = useState([]);
+    const [history, setHistory] = useState({});
+    const messages = history[activeId] || emptyMessages;
+    const receivedIds = useRef(new Set());
+
+    function addMessages(conversationId, incoming) {
+        setHistory(prev => {
+            const current = prev[conversationId] || emptyMessages;
+            const updated = mergeMessages(current, incoming);
+            return current === updated ? prev : { ...prev, [conversationId]: updated };
+        });
+    }
     const [inputText, setInputText] = useState('');
 
     // ── UI states ─────────────────────────────────────────────────────────────
@@ -159,29 +185,39 @@ export default function Chat() {
 
         // Incoming message
         const onMessage = payload => {
-            if (payload.conversation === activeId) {
-                setMessages(prev => {
-                    if (payload._id && prev.some(m => m._id === payload._id)) return prev;
-                    return [...prev, payload];
-                });
-                socket.emit('mark_read', { conversationId: activeId });
-            } else {
-                // Update unread count on sidebar
-                setConversations(prev => prev.map(c =>
-                    c._id === payload.conversation
-                        ? { ...c, unreadCount: (c.unreadCount || 0) + 1, lastMessage: payload, lastMessageAt: payload.createdAt }
-                        : c
-                ));
+            const id = payload.conversation;
+            if (!id || !payload._id || receivedIds.current.has(payload._id)) return;
+            receivedIds.current.add(payload._id);
+
+            const incoming = String(payload.sender) !== currentUserId;
+            const isOpen = id === activeId;
+            if (isOpen) {
+                addMessages(id, [payload]);
+                if (incoming) socket.emit('mark_read', { conversationId: id });
             }
+
+            setConversations(prev => prev.map(conv => {
+                if (conv._id !== id || conv.lastMessage?._id === payload._id) return conv;
+                const latest = !conv.lastMessageAt || payload.createdAt >= conv.lastMessageAt;
+                return {
+                    ...conv,
+                    lastMessage: latest ? payload : conv.lastMessage,
+                    lastMessageAt: latest ? payload.createdAt : conv.lastMessageAt,
+                    unreadCount: (conv.unreadCount || 0) + (incoming && !isOpen ? 1 : 0)
+                };
+            }));
         };
 
-        // Messages read receipt
-        const onMessagesRead = ({ conversationId, readAt }) => {
-            setMessages(prev => prev.map(msg =>
-                (msg.conversation === conversationId && !msg.readAt)
-                    ? { ...msg, readAt }
-                    : msg
-            ));
+        const onMessagesRead = ({ conversationId, userId, readAt }) => {
+            if (userId === currentUserId) return;
+            setHistory(prev => {
+                if (!prev[conversationId]) return prev;
+                const updated = prev[conversationId].map(msg =>
+                    String(msg.sender) === currentUserId && !msg.readAt && msg.createdAt <= readAt
+                        ? { ...msg, readAt } : msg
+                );
+                return { ...prev, [conversationId]: updated };
+            });
         };
 
         // Typing indicators
@@ -207,54 +243,37 @@ export default function Chat() {
             socket.off('typing_start', onTypingStart);
             socket.off('typing_stop', onTypingStop);
         };
-    }, [socket, activeId]);
-
-    // Poll for new messages if socket is not connected (e.g. serverless environment)
-    useEffect(() => {
-        if (!activeConversation) return;
-        const interval = setInterval(async () => {
-            if (!socket || !socket.connected) {
-                try {
-                    const { data: responseData } = await apiRequest(`/api/chat/conversations/${activeConversation._id}/messages`);
-                    if (responseData?.success && Array.isArray(responseData.data)) {
-                        setMessages(prev => {
-                            if (responseData.data.length !== prev.length || responseData.data.some((m, i) => m._id !== prev[i]?._id)) {
-                                return responseData.data;
-                            }
-                            return prev;
-                        });
-                    }
-                } catch {
-                    // Suppress polling error in background
-                }
-            }
-        }, 5000);
-        return () => clearInterval(interval);
-    }, [activeConversation, socket]);
-
-    // Scroll to bottom on new messages
-    useEffect(() => {
-        scrollToBottom();
-    }, [messages]);
-
-    // ── Conversation selection ────────────────────────────────────────────────
+    }, [socket, activeId, currentUserId]);
 
     useEffect(() => {
-        setMessages([]);
         if (!activeId) return;
 
         let selected = true;
-        const loadMessages = async () => {
+        let loadingHistory = false;
+        const loadHistory = async () => {
+            if (loadingHistory) return;
+            loadingHistory = true;
             try {
                 const { data } = await apiRequest(`/api/chat/conversations/${activeId}/messages`);
-                if (selected && data?.success) setMessages(data.data);
+                if (selected && data?.success) addMessages(activeId, data.data);
             } catch (err) {
                 if (selected) console.error('Failed to load messages:', err);
+            } finally {
+                loadingHistory = false;
             }
         };
-        loadMessages();
-        return () => { selected = false; };
-    }, [activeId]);
+
+        loadHistory();
+        const interval = !connectionId ? setInterval(loadHistory, 5000) : null;
+        return () => {
+            selected = false;
+            clearInterval(interval);
+        };
+    }, [activeId, connectionId]);
+
+    useEffect(() => {
+        scrollToBottom();
+    }, [messages]);
 
     // ── Sending & Typing ──────────────────────────────────────────────────────
 
@@ -304,10 +323,7 @@ export default function Chat() {
                     body: { text }
                 });
                 if (responseData?.success && responseData?.data) {
-                    setMessages(prev => {
-                        if (prev.some(m => m._id === responseData.data._id)) return prev;
-                        return [...prev, responseData.data];
-                    });
+                    addMessages(activeId, [responseData.data]);
                 }
             } catch (err) {
                 alert('Failed to send message: ' + (err.message || 'Unknown error'));
