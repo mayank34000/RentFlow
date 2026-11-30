@@ -34,7 +34,13 @@ export default function Chat() {
     // ── UI states ─────────────────────────────────────────────────────────────
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
-    const [isTyping, setIsTyping] = useState(false);
+    const [connectionId, setConnectionId] = useState(null);
+    const [httpFallback, setHttpFallback] = useState(false);
+    const [joinedId, setJoinedId] = useState(null);
+    const [joinError, setJoinError] = useState('');
+    const [joinAttempt, setJoinAttempt] = useState(0);
+    const roomReady = Boolean(socket?.connected && socket.id === connectionId && activeId && joinedId === activeId);
+    const canSend = roomReady || (httpFallback && !socket?.connected);
     const [typingUsers, setTypingUsers] = useState({});
 
     const messagesEndRef = useRef(null);
@@ -95,51 +101,70 @@ export default function Chat() {
         };
 
         fetchConversations();
-    }, [currentUserId]);
+    }, []);
 
     // ── Socket initialization ─────────────────────────────────────────────────
 
     useEffect(() => {
         const token = localStorage.getItem('token');
-        if (!token) return;
+        if (!token || !currentUserId) return;
 
-        // Connect to Socket.IO using JWT authentication
-        const newSocket = io(API_URL, {
-            auth: { token }
+        const client = io(API_URL || window.location.origin, { auth: { token } });
+        client.on('connect', () => {
+            setHttpFallback(false);
+            setConnectionId(client.id);
         });
+        client.on('disconnect', () => {
+            setJoinedId(null);
+            setConnectionId(null);
+            setJoinError('');
+            setTypingUsers({});
+        });
+        client.on('connect_error', () => setHttpFallback(true));
+        setSocket(client);
 
-        newSocket.on('connect', () => {
-            if (!activeId) return;
-            newSocket.emit('join_conversation', { conversationId: activeId }, joined => {
-                if (!joined?.success) return;
-                newSocket.emit('mark_read', { conversationId: activeId }, result => {
-                    if (result?.success) {
-                        setConversations(prev => prev.map(conv =>
-                            conv._id === activeId ? { ...conv, unreadCount: 0 } : conv
-                        ));
-                    }
-                });
+        return () => {
+            client.off();
+            client.disconnect();
+        };
+    }, [currentUserId]);
+
+    useEffect(() => {
+        setJoinedId(null);
+        setJoinError('');
+        if (!activeId || !connectionId || !socket?.connected) return;
+
+        let selected = true;
+        socket.timeout(10000).emit('join_conversation', { conversationId: activeId }, (err, reply) => {
+            if (!selected || socket.id !== connectionId) return;
+            if (err || !reply?.success || reply.conversationId !== activeId) {
+                setJoinError(reply?.message || 'Could not join this conversation.');
+                return;
+            }
+            setJoinedId(activeId);
+            socket.emit('mark_read', { conversationId: activeId }, result => {
+                if (selected && result?.success) {
+                    setConversations(prev => prev.map(conv =>
+                        conv._id === activeId ? { ...conv, unreadCount: 0 } : conv
+                    ));
+                }
             });
         });
 
-        newSocket.on('connect_error', (err) => {
-            console.error('Socket connection error:', err.message);
-        });
+        return () => { selected = false; };
+    }, [socket, connectionId, activeId, joinAttempt]);
+
+    useEffect(() => {
+        if (!socket) return;
 
         // Incoming message
-        newSocket.on('message', (payload) => {
-            setMessages(prev => {
-                // Deduplicate by _id to prevent double-rendering when
-                // the sender receives their own emitted message
-                if (payload._id && prev.some(m => m._id === payload._id)) {
-                    return prev;
-                }
-                return [...prev, payload];
-            });
-
-            // Auto-mark as read if we are looking at this conversation
-            if (activeId && payload.conversation === activeId) {
-                newSocket.emit('mark_read', { conversationId: activeId });
+        const onMessage = payload => {
+            if (payload.conversation === activeId) {
+                setMessages(prev => {
+                    if (payload._id && prev.some(m => m._id === payload._id)) return prev;
+                    return [...prev, payload];
+                });
+                socket.emit('mark_read', { conversationId: activeId });
             } else {
                 // Update unread count on sidebar
                 setConversations(prev => prev.map(c =>
@@ -148,36 +173,41 @@ export default function Chat() {
                         : c
                 ));
             }
-        });
+        };
 
         // Messages read receipt
-        newSocket.on('messages_read', ({ conversationId, readAt }) => {
+        const onMessagesRead = ({ conversationId, readAt }) => {
             setMessages(prev => prev.map(msg =>
                 (msg.conversation === conversationId && !msg.readAt)
                     ? { ...msg, readAt }
                     : msg
             ));
-        });
+        };
 
         // Typing indicators
-        newSocket.on('typing_start', ({ conversationId, userId }) => {
+        const onTypingStart = ({ conversationId, userId }) => {
             setTypingUsers(prev => ({ ...prev, [`${conversationId}_${userId}`]: true }));
-        });
+        };
 
-        newSocket.on('typing_stop', ({ conversationId, userId }) => {
+        const onTypingStop = ({ conversationId, userId }) => {
             setTypingUsers(prev => {
                 const next = { ...prev };
                 delete next[`${conversationId}_${userId}`];
                 return next;
             });
-        });
-
-        setSocket(newSocket);
-
-        return () => {
-            newSocket.disconnect();
         };
-    }, [currentUserId, activeId]);
+
+        socket.on('message', onMessage);
+        socket.on('messages_read', onMessagesRead);
+        socket.on('typing_start', onTypingStart);
+        socket.on('typing_stop', onTypingStop);
+        return () => {
+            socket.off('message', onMessage);
+            socket.off('messages_read', onMessagesRead);
+            socket.off('typing_start', onTypingStart);
+            socket.off('typing_stop', onTypingStop);
+        };
+    }, [socket, activeId]);
 
     // Poll for new messages if socket is not connected (e.g. serverless environment)
     useEffect(() => {
@@ -228,36 +258,45 @@ export default function Chat() {
 
     // ── Sending & Typing ──────────────────────────────────────────────────────
 
+    useEffect(() => {
+        return () => {
+            if (typingTimeoutRef.current) {
+                clearTimeout(typingTimeoutRef.current);
+                typingTimeoutRef.current = null;
+                if (socket?.connected && socket.id === connectionId) {
+                    socket.emit('typing_stop', { conversationId: activeId });
+                }
+            }
+        };
+    }, [socket, activeId, connectionId]);
+
     const handleTextChange = (e) => {
         setInputText(e.target.value);
+        if (!roomReady || socket.id !== connectionId) return;
 
-        if (!socket || !activeConversation) return;
-
-        if (!isTyping) {
-            setIsTyping(true);
-            socket.emit('typing_start', { conversationId: activeConversation._id });
-        }
-
-        if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-
+        if (!typingTimeoutRef.current) socket.emit('typing_start', { conversationId: activeId });
+        clearTimeout(typingTimeoutRef.current);
         typingTimeoutRef.current = setTimeout(() => {
-            setIsTyping(false);
-            socket.emit('typing_stop', { conversationId: activeConversation._id });
+            typingTimeoutRef.current = null;
+            if (socket.connected && socket.id === connectionId) {
+                socket.emit('typing_stop', { conversationId: activeId });
+            }
         }, 1500);
     };
 
     const sendMessage = async (e) => {
         e.preventDefault();
         const text = inputText.trim();
-        if (!text || !activeConversation) return;
+        if (!text || !activeConversation || !canSend) return;
 
-        if (socket && socket.connected) {
+        if (socket?.connected) {
+            if (!roomReady || socket.id !== connectionId) return;
             socket.emit('send_message', { conversationId: activeConversation._id, text }, (response) => {
                 if (!response.success) {
                     alert('Failed to send message: ' + (response.message || 'Unknown error'));
                 }
             });
-        } else {
+        } else if (httpFallback) {
             // Graceful HTTP REST fallback for serverless / disconnected socket environments
             try {
                 const { data: responseData } = await apiRequest(`/api/chat/conversations/${activeConversation._id}/messages`, {
@@ -273,13 +312,15 @@ export default function Chat() {
             } catch (err) {
                 alert('Failed to send message: ' + (err.message || 'Unknown error'));
             }
+        } else {
+            return;
         }
 
         setInputText('');
-        if (isTyping && socket && socket.connected) {
-            setIsTyping(false);
+        if (typingTimeoutRef.current && socket?.connected) {
+            clearTimeout(typingTimeoutRef.current);
+            typingTimeoutRef.current = null;
             socket.emit('typing_stop', { conversationId: activeConversation._id });
-            if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
         }
     };
 
@@ -390,6 +431,14 @@ export default function Chat() {
                             </div>
 
                             <div className="chat-input-area">
+                                {!canSend && (
+                                    <div role="status">
+                                        {joinError || 'Connecting to this conversation…'}
+                                        {joinError && (
+                                            <button type="button" onClick={() => setJoinAttempt(n => n + 1)}>Retry</button>
+                                        )}
+                                    </div>
+                                )}
                                 <form className="chat-input-form" onSubmit={sendMessage}>
                                     <input
                                         type="text"
@@ -398,7 +447,7 @@ export default function Chat() {
                                         value={inputText}
                                         onChange={handleTextChange}
                                     />
-                                    <button type="submit" className="btn-send" disabled={!inputText.trim()}>
+                                    <button type="submit" className="btn-send" disabled={!inputText.trim() || !canSend}>
                                         Send
                                     </button>
                                 </form>
