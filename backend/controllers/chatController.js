@@ -4,6 +4,7 @@ const mongoose = require('mongoose');
 const Conversation = require('../models/Conversation');
 const Message = require('../models/Message');
 const Booking = require('../models/Booking');
+const Listing = require('../models/Listing');
 const saveChatMessage = require('../utils/saveChatMessage');
 
 exports.getOrCreateConversation = async (req, res) => {
@@ -167,8 +168,21 @@ exports.getMyConversations = async (req, res) => {
             });
         }
 
+        const listingIds = conversations.map(conv => conv.booking?.listing).filter(Boolean);
+        const listings = listingIds.length
+            ? await Listing.find({ _id: { $in: listingIds } }).select('title').lean()
+            : [];
+        const titles = new Map(listings.map(listing => [String(listing._id), listing.title]));
+
         const data = conversations.map(doc => {
             const conv = doc.toObject ? doc.toObject() : doc;
+            if (conv.booking) {
+                conv.rentalSummary = {
+                    itemTitle: conv.booking.itemTitle || titles.get(String(conv.booking.listing)) || null,
+                    startDate: conv.booking.startDate || null,
+                    endDate: conv.booking.endDate || null
+                };
+            }
             conv.unreadCount = unreadCountsMap[String(conv._id)] || 0;
             return conv;
         });

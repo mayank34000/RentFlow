@@ -12,6 +12,28 @@ import { apiRequest, API_URL } from './services/api';
 // CHAT UI COMPONENT
 // ============================================================================
 
+const rentalDate = new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+
+function RentalDetails({ conversation }) {
+    const booking = conversation.booking;
+    const details = conversation.rentalSummary || booking;
+    if (!details) return <div className="chat-rental-details">Rental details unavailable</div>;
+
+    const title = details.itemTitle || booking?.listing?.title;
+    const bookingId = booking?._id || (typeof booking === 'string' ? booking : '');
+    const fallback = bookingId ? `Booking #${bookingId.slice(-6)}` : 'Rental item unavailable';
+    const start = details.startDate ? new Date(details.startDate) : null;
+    const end = details.endDate ? new Date(details.endDate) : null;
+    const hasStart = start && !Number.isNaN(start.getTime());
+    const hasEnd = end && !Number.isNaN(end.getTime());
+    let dates = 'Dates unavailable';
+    if (hasStart && hasEnd && start <= end) dates = rentalDate.formatRange(start, end);
+    else if (hasStart && !hasEnd) dates = `From ${rentalDate.format(start)}`;
+    else if (hasEnd && !hasStart) dates = `Until ${rentalDate.format(end)}`;
+
+    return <div className="chat-rental-details">{title || fallback} · {dates}</div>;
+}
+
 export default function Chat() {
     // ── Shared navbar hooks ───────────────────────────────────────────────────
     useTheme();
@@ -348,7 +370,7 @@ export default function Chat() {
                                 {conversations.map(conv => {
                                     // Determine the "other" participant name for display
                                     const otherParticipant = conv.participants?.find(p => String(p._id) !== currentUserId);
-                                    const title = otherParticipant ? (otherParticipant.name || otherParticipant.username) : 'Chat';
+                                    const title = otherParticipant ? (otherParticipant.name || otherParticipant.username || 'Chat') : 'Chat';
                                     const initials = title.substring(0, 2).toUpperCase();
 
                                     return (
@@ -360,6 +382,7 @@ export default function Chat() {
                                             <div className="conversation-avatar">{initials}</div>
                                             <div className="conversation-details">
                                                 <div className="conversation-name">{title}</div>
+                                                <RentalDetails conversation={conv} />
                                                 <div className="conversation-last-message">
                                                     {conv.lastMessage?.text || 'No messages yet'}
                                                 </div>
@@ -381,10 +404,7 @@ export default function Chat() {
                                 <div className="chat-header-title">
                                     {activeConversation.participants?.find(p => String(p._id) !== currentUserId)?.name || 'Conversation'}
                                 </div>
-                                <div className="chat-header-status">
-                                    {/* Mock online status or use real presence if available */}
-                                    Online
-                                </div>
+                                <RentalDetails conversation={activeConversation} />
                             </div>
 
                             <div className="messages-container">
