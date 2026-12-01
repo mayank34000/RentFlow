@@ -103,122 +103,63 @@ const scrubBookingPhones = (bookingDoc, currentUserId, isViewerPro) => {
     return b;
 };
 
-/**
- * Settles held booking escrow funds:
- * - Releases security deposit (depositPaise) back to renter's available balance (DEPOSIT_RELEASE).
- * - Credits rental earnings (rentalPaise - commissionPaise) to lender's available balance (RENTAL_EARNING).
- * - Clears locked escrow on renter.
- * - Transitions booking fundsState to 'SETTLED'.
- */
-async function settleBookingFunds(bookingDoc) {
-    if (!bookingDoc || bookingDoc.fundsState !== 'HELD') return bookingDoc;
+// Keep each ledger snapshot and its wallet deltas in the same booking transaction.
+async function postWalletEntry(session, booking, wallet, type, balanceDelta, lockedDelta, details = {}) {
+    wallet.balancePaise += balanceDelta;
+    wallet.lockedPaise += lockedDelta;
+    await wallet.save({ session });
+    await WalletLedger.create([{
+        wallet: wallet._id, user: wallet.user, booking: booking._id, type,
+        balanceDeltaPaise: balanceDelta, lockedDeltaPaise: lockedDelta,
+        balanceAfterPaise: wallet.balancePaise, lockedAfterPaise: wallet.lockedPaise,
+        idempotencyKey: `${type}:${booking._id}`, ...details
+    }], { session });
+}
 
-    const renterId = bookingDoc.renter._id || bookingDoc.renter;
-    const lenderId = bookingDoc.lender._id || bookingDoc.lender;
+async function bookingWallet(user, session) {
+    return Wallet.findOneAndUpdate({ user }, { $setOnInsert: { user } }, { upsert: true, new: true, session });
+}
 
-    const rentalPaise = bookingDoc.rentalPaise || 0;
-    const depositPaise = bookingDoc.depositPaise || 0;
-    const commissionPaise = bookingDoc.commissionPaise || 0;
-    const lenderNetEarning = bookingDoc.subtotal ? Math.round(bookingDoc.subtotal * 100) : Math.max(0, rentalPaise - commissionPaise);
+async function completeBooking(filter) {
+    const updated = await mongoose.connection.transaction(async session => {
+        const booking = await Booking.findOne(filter).session(session);
+        if (!booking) return null;
+        if (booking.status === 'Completed' && booking.fundsState !== 'HELD') return booking;
 
-    const renterWallet = await getOrCreateWallet(renterId);
-    const lenderWallet = await getOrCreateWallet(lenderId);
+        if (booking.fundsState === 'HELD') {
+            // Older releases inserted ledger rows before updating balances. A partial
+            // settlement needs reconciliation against wallet history before any replay.
+            const previous = await WalletLedger.exists({ booking: booking._id,
+                type: { $in: ['DEPOSIT_RELEASE', 'RENTAL_SETTLE', 'RENTAL_EARNING', 'COMMISSION_FEE',
+                    'DEPOSIT_DEDUCTION', 'DAMAGE_COMPENSATION', 'RENTAL_RELEASE'] }
+            }).session(session);
+            if (previous) throw Object.assign(new Error('Existing settlement entries require reconciliation.'), { statusCode: 409 });
 
-    // 1. Refund Security Deposit to Renter's available wallet balance
-    if (depositPaise > 0) {
-        const depositReleaseKey = `DEPOSIT_RELEASE:${bookingDoc._id}`;
-        const freshRenter = await Wallet.findById(renterWallet._id);
-        await WalletLedger.create({
-            wallet: renterWallet._id,
-            user: renterId,
-            type: 'DEPOSIT_RELEASE',
-            balanceDeltaPaise: depositPaise,
-            lockedDeltaPaise: -depositPaise,
-            balanceAfterPaise: freshRenter.balancePaise + depositPaise,
-            lockedAfterPaise: Math.max(0, freshRenter.lockedPaise - depositPaise),
-            booking: bookingDoc._id,
-            idempotencyKey: depositReleaseKey,
-            note: `Security deposit refund for booking ${bookingDoc._id}`
-        });
-        await Wallet.findByIdAndUpdate(renterWallet._id, {
-            $inc: { balancePaise: depositPaise, lockedPaise: -depositPaise }
-        }).orFail();
-    }
-
-    // 2. Clear remaining locked rental fee from Renter's escrow
-    if (rentalPaise > 0) {
-        const rentalSettleKey = `RENTAL_SETTLE:${bookingDoc._id}`;
-        const freshRenter = await Wallet.findById(renterWallet._id);
-        await WalletLedger.create({
-            wallet: renterWallet._id,
-            user: renterId,
-            type: 'RENTAL_SETTLE',
-            balanceDeltaPaise: 0,
-            lockedDeltaPaise: -rentalPaise,
-            balanceAfterPaise: freshRenter.balancePaise,
-            lockedAfterPaise: Math.max(0, freshRenter.lockedPaise - rentalPaise),
-            booking: bookingDoc._id,
-            idempotencyKey: rentalSettleKey,
-            note: `Rental escrow release for booking ${bookingDoc._id}`
-        });
-        await Wallet.findByIdAndUpdate(renterWallet._id, {
-            $inc: { lockedPaise: -rentalPaise }
-        }).orFail();
-    }
-
-    // 3. Credit rental earnings to Lender's wallet
-    if (lenderNetEarning > 0) {
-        const rentalEarningKey = `RENTAL_EARNING:${bookingDoc._id}`;
-        const freshLender = await Wallet.findById(lenderWallet._id);
-        await WalletLedger.create({
-            wallet: lenderWallet._id,
-            user: lenderId,
-            type: 'RENTAL_EARNING',
-            balanceDeltaPaise: lenderNetEarning,
-            lockedDeltaPaise: 0,
-            balanceAfterPaise: freshLender.balancePaise + lenderNetEarning,
-            lockedAfterPaise: freshLender.lockedPaise,
-            booking: bookingDoc._id,
-            idempotencyKey: rentalEarningKey,
-            note: `Rental earnings for booking ${bookingDoc._id}`
-        });
-        await Wallet.findByIdAndUpdate(lenderWallet._id, {
-            $inc: { balancePaise: lenderNetEarning }
-        }).orFail();
-    }
-
-    // 4. Record platform commission fee
-    if (commissionPaise > 0) {
-        const commissionKey = `COMMISSION_FEE:${bookingDoc._id}`;
-        const freshLender = await Wallet.findById(lenderWallet._id);
-        await WalletLedger.create({
-            wallet: lenderWallet._id,
-            user: lenderId,
-            type: 'COMMISSION_FEE',
-            balanceDeltaPaise: 0,
-            lockedDeltaPaise: 0,
-            balanceAfterPaise: freshLender.balancePaise,
-            lockedAfterPaise: freshLender.lockedPaise,
-            booking: bookingDoc._id,
-            idempotencyKey: commissionKey,
-            note: `Platform fee on booking ${bookingDoc._id}`
-        });
-    }
-
-    // 5. Update booking fundsState to 'SETTLED'
-    const updated = await Booking.findByIdAndUpdate(
-        bookingDoc._id,
-        { fundsState: 'SETTLED', receiptEmailRetryAt: new Date() },
-        { new: true }
-    );
-    if (updated) {
+            const renter = await bookingWallet(booking.renter, session);
+            const lender = await bookingWallet(booking.lender, session);
+            const rental = booking.rentalPaise || 0;
+            const deposit = booking.depositPaise || 0;
+            const fee = booking.commissionPaise || 0;
+            const earnings = booking.subtotal ? Math.round(booking.subtotal * 100) : Math.max(0, rental - fee);
+            if (deposit) await postWalletEntry(session, booking, renter, 'DEPOSIT_RELEASE', deposit, -deposit);
+            if (rental) await postWalletEntry(session, booking, renter, 'RENTAL_SETTLE', 0, -rental);
+            if (earnings) await postWalletEntry(session, booking, lender, 'RENTAL_EARNING', earnings, 0);
+            if (fee) await postWalletEntry(session, booking, lender, 'COMMISSION_FEE', 0, 0);
+            booking.fundsState = 'SETTLED';
+            booking.receiptEmailRetryAt = new Date();
+        }
+        booking.status = 'Completed';
+        booking.completedAt ||= new Date();
+        return booking.save({ session });
+    });
+    if (updated?.receiptEmailRetryAt) {
         try {
             await deliverReceiptEmail(updated._id);
         } catch (err) {
             console.warn('[Mail] Final receipt remains pending:', err.message);
         }
     }
-    return updated || bookingDoc;
+    return updated;
 }
 
 // A crashed sender leaves a short lease. Retries deliver the saved message only.
@@ -332,16 +273,8 @@ async function applyLifecycleTransitions(bookingDocs) {
         // 3. Active auto-completes when now >= endDate and settles funds (refunds deposit to renter wallet!)
         else if (doc.status === 'Active') {
             if (doc.endDate && now >= new Date(doc.endDate)) {
-                const claimed = await Booking.findOneAndUpdate(
-                    { _id: doc._id, status: 'Active', endDate: { $lte: now } },
-                    { status: 'Completed', completedAt: now },
-                    { new: true }
-                );
-                if (claimed) {
-                    doc.status = 'Completed';
-                    doc.completedAt = claimed.completedAt;
-                    await settleBookingFunds(claimed);
-                }
+                const completed = await completeBooking({ _id: doc._id, status: 'Active', endDate: { $lte: now } });
+                if (completed) Object.assign(doc, { status: completed.status, completedAt: completed.completedAt, fundsState: completed.fundsState });
             }
         }
 
@@ -352,16 +285,10 @@ async function applyLifecycleTransitions(bookingDocs) {
             const isEnded = doc.endDate && (now >= new Date(doc.endDate));
 
             if (isInspectionPassed || isEnded) {
-                const claimed = await Booking.findOneAndUpdate(
-                    { _id: doc._id, status: 'Returned' },
-                    { status: 'Completed', completedAt: new Date() },
-                    { new: true }
-                );
-                if (claimed) {
-                    doc.status = 'Completed';
-                    doc.completedAt = claimed.completedAt;
-                    await settleBookingFunds(claimed);
-                }
+                const completed = await completeBooking({ _id: doc._id, status: 'Returned', $or: [
+                    { endDate: { $lte: now } }, { returnedAt: { $ne: null, $lte: new Date(now - seventyTwoHoursMs) } }
+                ] });
+                if (completed) Object.assign(doc, { status: completed.status, completedAt: completed.completedAt, fundsState: completed.fundsState });
             }
         }
     }
@@ -376,7 +303,21 @@ async function runLifecycleHygiene() {
         const candidates = await Booking.find({
             status: { $in: ['Pending', 'Approved', 'Active', 'Returned'] }
         });
-        await applyLifecycleTransitions(candidates);
+        for (const booking of candidates) {
+            try {
+                await applyLifecycleTransitions([booking]);
+            } catch (err) {
+                console.error('[Lifecycle Hygiene] Booking', booking._id, err.message);
+            }
+        }
+        const stranded = await Booking.find({ status: 'Completed', fundsState: 'HELD' }).select('_id').lean();
+        for (const booking of stranded) {
+            try {
+                await completeBooking({ _id: booking._id, status: 'Completed', fundsState: 'HELD' });
+            } catch (err) {
+                console.error('[Settlement] Booking', booking._id, err.message);
+            }
+        }
     } catch (err) {
         console.error('[Lifecycle Hygiene] Sweep error:', err.message);
     }
@@ -1577,11 +1518,9 @@ exports.confirmReturn = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid booking ID.' });
         }
 
-        const updated = await Booking.findOneAndUpdate(
-            { _id: bookingId, lender: req.user._id, status: { $in: ['Returned', 'Active'] } },
-            { status: 'Completed', completedAt: new Date() },
-            { new: true }
-        );
+        const updated = await completeBooking({
+            _id: bookingId, lender: req.user._id, status: { $in: ['Returned', 'Active', 'Completed'] }
+        });
 
         if (!updated) {
             const existing = await Booking.findById(bookingId);
@@ -1594,15 +1533,13 @@ exports.confirmReturn = async (req, res) => {
             return res.status(409).json({ success: false, message: 'Only Active or Returned bookings can be confirmed.' });
         }
 
-        // Release security deposit to tenant, credit rental earnings to lender minus commission
-        const settled = await settleBookingFunds(updated);
-
         return res.status(200).json({
             success: true,
             message: 'Return confirmed and booking completed successfully.',
-            data: settled
+            data: updated
         });
     } catch (err) {
+        if (err.statusCode === 409) return res.status(409).json({ success: false, message: err.message });
         return res.status(500).json({ success: false, message: 'Internal server error' });
     }
 };
@@ -1736,162 +1673,74 @@ exports.getPaymentQuote = async (req, res) => {
     }
 };
 
-/**
- * POST /api/bookings/:id/pay-wallet
- * Pay full rental fee + security deposit using available wallet balance.
- */
-exports.payBookingWithWallet = async (req, res) => {
-    try {
-        const bookingId = req.params.id;
-        if (!mongoose.Types.ObjectId.isValid(bookingId)) {
-            return res.status(400).json({ success: false, message: 'Invalid booking ID.' });
-        }
-
-        const booking = await Booking.findById(bookingId);
-        if (!booking) {
-            return res.status(404).json({ success: false, message: 'Booking not found.' });
-        }
-
-        if (String(booking.renter) !== String(req.user._id)) {
-            return res.status(403).json({ success: false, message: 'Only the booker can pay for this booking.' });
-        }
-
-        await applyLifecycleTransitions([booking]);
-
-        if (booking.status !== 'Approved') {
-            return res.status(400).json({
-                success: false,
-                message: `Booking is in ${booking.status} status and cannot be paid.`
-            });
-        }
-
-        if (booking.paymentStatus === 'PAID') {
-            return res.status(200).json({
-                success: true,
-                message: 'Booking has already been paid.',
-                data: booking
-            });
-        }
-
-        const now = new Date();
-        if (booking.paymentDueAt && now >= new Date(booking.paymentDueAt)) {
-            await Booking.findByIdAndUpdate(booking._id, { status: 'Expired' });
-            return res.status(400).json({
-                success: false,
-                message: 'The payment window for this booking has expired.'
-            });
-        }
-
-        const rentalPaise = booking.rentalPaise || Math.round((booking.subtotal || 0) * 100);
-        const depositPaise = booking.depositPaise || Math.round((booking.securityDeposit || 0) * 100);
-        const totalPaise = rentalPaise + depositPaise;
-
-        const wallet = await getOrCreateWallet(req.user._id);
-        if (wallet.balancePaise < totalPaise) {
-            return res.status(400).json({
-                success: false,
-                message: 'Insufficient wallet balance to cover the full booking amount.',
-                walletBalancePaise: wallet.balancePaise,
-                totalPaise
-            });
-        }
-
-        // Section D: Insert-first idempotency for ledger rows
-        const rentalKey = `RENTAL_HOLD:${booking._id}`;
-        const depositKey = `DEPOSIT_HOLD:${booking._id}`;
-
-        let rentalLedger;
-        try {
-            rentalLedger = await WalletLedger.create({
-                wallet: wallet._id,
-                user: req.user._id,
-                type: 'RENTAL_HOLD',
-                balanceDeltaPaise: -rentalPaise,
-                lockedDeltaPaise: rentalPaise,
-                balanceAfterPaise: wallet.balancePaise - rentalPaise,
-                lockedAfterPaise: wallet.lockedPaise + rentalPaise,
-                booking: booking._id,
-                idempotencyKey: rentalKey,
-                note: `Rental hold for booking ${booking._id}`
-            });
-        } catch (err) {
-            if (err.code === 11000) {
-                return res.status(200).json({ success: true, message: 'Payment already processed.' });
-            }
-            throw err;
-        }
-
-        let depositLedger;
-        if (depositPaise > 0) {
-            try {
-                depositLedger = await WalletLedger.create({
-                    wallet: wallet._id,
-                    user: req.user._id,
-                    type: 'DEPOSIT_HOLD',
-                    balanceDeltaPaise: -depositPaise,
-                    lockedDeltaPaise: depositPaise,
-                    balanceAfterPaise: wallet.balancePaise - totalPaise,
-                    lockedAfterPaise: wallet.lockedPaise + totalPaise,
-                    booking: booking._id,
-                    idempotencyKey: depositKey,
-                    note: `Security deposit hold for booking ${booking._id}`
+// A captured gateway payment belongs to the renter even if the booking has since
+// expired or another payment has already covered it. Credit that order exactly once.
+async function fundBooking(bookingId, renterId, payment) {
+    return mongoose.connection.transaction(async session => {
+        const booking = await Booking.findById(bookingId).session(session);
+        const fail = (status, message) => ({ status, body: { success: false, message } });
+        if (!booking) return fail(404, 'Booking not found.');
+        if (!booking.renter.equals(renterId)) return fail(403, 'Only the booker can pay for this booking.');
+        const wallet = await bookingWallet(renterId, session);
+        if (payment) {
+            const order = await TopupOrder.findOne({ razorpayOrderId: payment.orderId, user: renterId,
+                purpose: 'BOOKING', booking: bookingId }).session(session);
+            if (!order || order.amountPaise !== payment.amount) return fail(409, 'Payment order has changed.');
+            if (order.status === 'PAID' && order.razorpayPaymentId !== payment.id) return fail(409, 'Order already paid with another payment.');
+            if (order.status !== 'PAID') {
+                await postWalletEntry(session, booking, wallet, 'TOPUP', order.amountPaise, 0, {
+                    idempotencyKey: 'TOPUP:' + payment.orderId, razorpayPaymentId: payment.id
                 });
-            } catch (err) {
-                if (err.code === 11000) {
-                    // Already processed
-                } else {
-                    await WalletLedger.findByIdAndDelete(rentalLedger._id);
-                    throw err;
-                }
+                order.status = 'PAID';
+                order.razorpayPaymentId = payment.id;
+                await order.save({ session });
             }
         }
-
-        // Conditional balance deduction on wallet
-        const updatedWallet = await Wallet.findOneAndUpdate(
-            { _id: wallet._id, balancePaise: { $gte: totalPaise } },
-            { $inc: { balancePaise: -totalPaise, lockedPaise: totalPaise } },
-            { new: true }
-        );
-
-        if (!updatedWallet) {
-            if (rentalLedger) await WalletLedger.findByIdAndDelete(rentalLedger._id);
-            if (depositLedger) await WalletLedger.findByIdAndDelete(depositLedger._id);
-            return res.status(400).json({
-                success: false,
-                message: 'Insufficient wallet balance.'
-            });
+        if (booking.paymentStatus === 'PAID') {
+            return { status: 200, body: { success: true, message: 'Booking has already been paid.', data: booking } };
         }
+        const now = new Date();
+        if (booking.status === 'Approved' && (booking.startDate <= now || (booking.paymentDueAt && booking.paymentDueAt <= now))) {
+            booking.status = 'Expired';
+            await booking.save({ session });
+        }
+        if (booking.status !== 'Approved') return fail(400, 'Booking cannot be paid in its current state.' +
+            (payment ? ' The captured amount is in your wallet.' : ''));
+        const rental = booking.rentalPaise || Math.round((booking.subtotal || 0) * 100);
+        const deposit = booking.depositPaise || Math.round((booking.securityDeposit || 0) * 100);
+        if (wallet.balancePaise < rental + deposit) {
+            return { status: 400, body: { success: false, message: 'Insufficient wallet balance to cover the full booking amount.',
+                walletBalancePaise: wallet.balancePaise, totalPaise: rental + deposit } };
+        }
+        await postWalletEntry(session, booking, wallet, 'RENTAL_HOLD', -rental, rental);
+        if (deposit) await postWalletEntry(session, booking, wallet, 'DEPOSIT_HOLD', -deposit, deposit);
+        booking.status = 'Active';
+        booking.paymentStatus = 'PAID';
+        booking.fundsState = 'HELD';
+        booking.startDate = booking.paidAt = now;
+        if (payment) {
+            booking.razorpayOrderId = payment.orderId;
+            booking.razorpayPaymentId = payment.id;
+        }
+        await booking.save({ session });
+        return { status: 200, body: { success: true, message: 'Payment completed and rental confirmed!', data: booking } };
+    });
+}
 
-        const nowPaid = new Date();
-        const durationDays = booking.totalDays || 1;
-        const activeStartDate = new Date(nowPaid);
-        const calculatedEndDate = new Date(activeStartDate.getTime() + durationDays * 24 * 60 * 60 * 1000);
-        const activeEndDate = (booking.endDate && new Date(booking.endDate) > nowPaid)
-            ? new Date(booking.endDate)
-            : calculatedEndDate;
+function paymentFailure(res, err) {
+    if (err.code === 20) return res.status(503).json({ success: false, message: 'Payments require a MongoDB replica set.' });
+    if (err.code === 11000) return res.status(409).json({ success: false, message: 'Existing payment entries require reconciliation.' });
+    console.error('[Booking] Payment failed:', err.message);
+    return res.status(500).json({ success: false, message: 'Could not process payment. Refresh the booking before retrying.' });
+}
 
-        // Update booking state to Active, PAID, and HELD so rental countdown timer starts immediately
-        const updatedBooking = await Booking.findByIdAndUpdate(
-            booking._id,
-            {
-                status: 'Active',
-                paymentStatus: 'PAID',
-                fundsState: 'HELD',
-                startDate: activeStartDate,
-                endDate: activeEndDate,
-                paidAt: nowPaid
-            },
-            { new: true }
-        );
-
-        return res.status(200).json({
-            success: true,
-            message: 'Payment completed successfully from wallet! Your rental is confirmed.',
-            data: updatedBooking
-        });
+exports.payBookingWithWallet = async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid booking ID.' });
+    try {
+        const result = await fundBooking(req.params.id, req.user._id);
+        return res.status(result.status).json(result.body);
     } catch (err) {
-        console.error('[Booking] payBookingWithWallet error:', err.message);
-        return res.status(500).json({ success: false, message: 'Failed to process wallet payment for booking.' });
+        return paymentFailure(res, err);
     }
 };
 
@@ -2033,7 +1882,8 @@ exports.verifyBookingPayment = async (req, res) => {
             return res.status(403).json({ success: false, message: 'Only the booker can verify payment for this booking.' });
         }
 
-        if (booking.paymentStatus === 'PAID') {
+        if (booking.paymentStatus === 'PAID' && booking.razorpayOrderId === razorpay_order_id &&
+            booking.razorpayPaymentId === razorpay_payment_id) {
             return res.status(200).json({
                 success: true,
                 message: 'Payment already verified.',
@@ -2075,118 +1925,17 @@ exports.verifyBookingPayment = async (req, res) => {
             });
         }
 
-        const rentalPaise = booking.rentalPaise || Math.round((booking.subtotal || 0) * 100);
-        const depositPaise = booking.depositPaise || Math.round((booking.securityDeposit || 0) * 100);
-        const totalPaise = rentalPaise + depositPaise;
-
-        const wallet = await getOrCreateWallet(req.user._id);
-        const shortfallPaise = topupOrder.amountPaise;
-
-        // 1. Credit shortfall to wallet via TOPUP ledger
-        const topupKey = `TOPUP:${razorpay_order_id}`;
-        try {
-            await WalletLedger.create({
-                wallet: wallet._id,
-                user: req.user._id,
-                type: 'TOPUP',
-                balanceDeltaPaise: shortfallPaise,
-                lockedDeltaPaise: 0,
-                balanceAfterPaise: wallet.balancePaise + shortfallPaise,
-                lockedAfterPaise: wallet.lockedPaise,
-                booking: booking._id,
-                idempotencyKey: topupKey,
-                razorpayPaymentId: razorpay_payment_id,
-                note: `Topup for booking payment ${booking._id}`
-            });
-            await Wallet.findByIdAndUpdate(wallet._id, { $inc: { balancePaise: shortfallPaise } });
-        } catch (err) {
-            if (err.code !== 11000) throw err;
+        if (paymentDetails.order_id !== razorpay_order_id || Number(paymentDetails.amount) !== topupOrder.amountPaise) {
+            return res.status(400).json({ success: false, message: 'Captured payment does not match the booking order.' });
         }
-
-        const freshWallet = await Wallet.findById(wallet._id);
-
-        // 2. Lock rental and deposit into escrow
-        const rentalKey = `RENTAL_HOLD:${booking._id}`;
-        const depositKey = `DEPOSIT_HOLD:${booking._id}`;
-
-        try {
-            await WalletLedger.create({
-                wallet: wallet._id,
-                user: req.user._id,
-                type: 'RENTAL_HOLD',
-                balanceDeltaPaise: -rentalPaise,
-                lockedDeltaPaise: rentalPaise,
-                balanceAfterPaise: freshWallet.balancePaise - rentalPaise,
-                lockedAfterPaise: freshWallet.lockedPaise + rentalPaise,
-                booking: booking._id,
-                idempotencyKey: rentalKey,
-                note: `Rental hold for booking ${booking._id}`
-            });
-        } catch (err) {
-            if (err.code !== 11000) throw err;
-        }
-
-        if (depositPaise > 0) {
-            try {
-                await WalletLedger.create({
-                    wallet: wallet._id,
-                    user: req.user._id,
-                    type: 'DEPOSIT_HOLD',
-                    balanceDeltaPaise: -depositPaise,
-                    lockedDeltaPaise: depositPaise,
-                    balanceAfterPaise: freshWallet.balancePaise - totalPaise,
-                    lockedAfterPaise: freshWallet.lockedPaise + totalPaise,
-                    booking: booking._id,
-                    idempotencyKey: depositKey,
-                    note: `Security deposit hold for booking ${booking._id}`
-                });
-            } catch (err) {
-                if (err.code !== 11000) throw err;
-            }
-        }
-
-        await Wallet.findByIdAndUpdate(wallet._id, {
-            $inc: { balancePaise: -totalPaise, lockedPaise: totalPaise }
+        const result = await fundBooking(bookingId, req.user._id, {
+            orderId: razorpay_order_id, id: razorpay_payment_id, amount: topupOrder.amountPaise
         });
-
-        topupOrder.status = 'PAID';
-        topupOrder.razorpayPaymentId = razorpay_payment_id;
-        await topupOrder.save();
-
-        const nowPaid = new Date();
-        const durationDays = booking.totalDays || 1;
-        const activeStartDate = new Date(nowPaid);
-        const calculatedEndDate = new Date(activeStartDate.getTime() + durationDays * 24 * 60 * 60 * 1000);
-        const activeEndDate = (booking.endDate && new Date(booking.endDate) > nowPaid)
-            ? new Date(booking.endDate)
-            : calculatedEndDate;
-
-        // Update booking state to Active, PAID, and HELD so rental countdown timer starts immediately
-        const updatedBooking = await Booking.findByIdAndUpdate(
-            booking._id,
-            {
-                status: 'Active',
-                paymentStatus: 'PAID',
-                fundsState: 'HELD',
-                startDate: activeStartDate,
-                endDate: activeEndDate,
-                razorpayOrderId: razorpay_order_id,
-                razorpayPaymentId: razorpay_payment_id,
-                paidAt: nowPaid
-            },
-            { new: true }
-        );
-
-        return res.status(200).json({
-            success: true,
-            message: 'Payment verified and rental confirmed!',
-            data: updatedBooking
-        });
+        return res.status(result.status).json(result.body);
     } catch (err) {
         if (err.statusCode === 503) {
             return res.status(503).json({ success: false, message: err.message });
         }
-        console.error('[Booking] verifyBookingPayment error:', err.message);
-        return res.status(500).json({ success: false, message: 'Failed to verify booking payment.' });
+        return paymentFailure(res, err);
     }
 };

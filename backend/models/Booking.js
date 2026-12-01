@@ -6,16 +6,8 @@
  * Represents a single rental transaction between a renter and a lender
  * for a specific listing over a date range.
  *
- * SCOPE NOTES (what this file intentionally does NOT contain):
- *  - No date business validation (endDate > startDate, min/max duration, past-date
- *    checks). Those rules live in the booking controller (Task 3).
- *  - No availability / overlap checking. The controller queries bookings whose
- *    status is NOT 'Cancelled' or 'Rejected' before creating a new one.
- *  - No lifecycle auto-transitions (e.g. Active → Completed). The controller
- *    handles status changes on read or explicit action.
- *  - No User.js or Listing.js are required here; the refs 'User' and 'Listing'
- *    are string identifiers that Mongoose resolves at query time when those
- *    models are registered (by whoever owns them on the team).
+ * The controller validates rental dates and excludes Cancelled, Rejected and
+ * Expired bookings from availability checks. It also applies lifecycle changes.
  */
 
 const mongoose = require('mongoose');
