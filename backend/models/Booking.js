@@ -22,6 +22,13 @@ const mongoose = require('mongoose');
 
 // ── Schema ────────────────────────────────────────────────────────────────────
 
+const pickupPlanSchema = new mongoose.Schema({
+    place: { type: String, required: true, trim: true, maxlength: 200 },
+    time: { type: Date, required: true },
+    proposedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    confirmedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
+}, { _id: false });
+
 const bookingSchema = new mongoose.Schema(
     {
         // ── References ───────────────────────────────────────────────────────
@@ -52,6 +59,12 @@ const bookingSchema = new mongoose.Schema(
         endDate: {
             type: Date,
             required: true,
+        },
+
+        pickup: {
+            revision: { type: Number, default: 0 },
+            pending: { type: pickupPlanSchema, default: null },
+            confirmed: { type: pickupPlanSchema, default: null }
         },
 
         // ── Financials ────────────────────────────────────────────────────────

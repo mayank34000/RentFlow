@@ -922,6 +922,83 @@ exports.getBookingById = async (req, res) => {
     }
 };
 
+// Both reads and writes are scoped to the two people on this booking.
+async function findPickupBooking(req, res) {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+        res.status(400).json({ success: false, message: 'Invalid booking ID.' });
+        return null;
+    }
+    const user = req.user._id;
+    const booking = await Booking.findOne({ _id: req.params.id, $or: [{ renter: user }, { lender: user }] })
+        .select('pickup status endDate paymentStatus paymentDueAt startDate');
+    if (!booking) res.status(404).json({ success: false, message: 'Booking unavailable for this account.' });
+    return booking;
+}
+
+exports.getPickup = async (req, res) => {
+    try {
+        const booking = await findPickupBooking(req, res);
+        if (booking) return res.json({ success: true, data: booking.pickup });
+    } catch {
+        return res.status(500).json({ success: false, message: 'Could not load pickup arrangements.' });
+    }
+};
+
+// PATCH accepts { action, revision } and, for "propose", { place, time }.
+// A counterproposal is another "propose" against the last revision the user saw.
+exports.updatePickup = async (req, res) => {
+    try {
+        const booking = await findPickupBooking(req, res);
+        if (!booking) return;
+        const { revision, action, place, time } = req.body || {};
+        if (!Number.isSafeInteger(revision) || revision < 0 || !['propose', 'confirm', 'decline'].includes(action)) {
+            return res.status(400).json({ success: false, message: 'Supply a pickup action and the current revision.' });
+        }
+        const now = new Date();
+        const expiredApproval = booking.status === 'Approved' && booking.paymentStatus !== 'PAID'
+            && (booking.startDate <= now || (booking.paymentDueAt && booking.paymentDueAt <= now));
+        if (!['Approved', 'Active'].includes(booking.status) || booking.endDate <= now || expiredApproval) {
+            return res.status(409).json({ success: false, message: 'Pickup planning is closed for this booking.' });
+        }
+        const pickup = booking.pickup;
+        const conflict = () => res.status(409).json({ success: false, message: 'Pickup arrangements changed. Refresh and try again.' });
+        if (revision !== pickup.revision) return conflict();
+
+        const changes = {};
+        if (action === 'propose') {
+            if (typeof place !== 'string' || !place.trim() || place.trim().length > 200) {
+                return res.status(400).json({ success: false, message: 'Enter a pickup place of 1 to 200 characters.' });
+            }
+            const when = typeof time === 'string' && /T.*(?:Z|[+-]\d{2}:\d{2})$/i.test(time) ? new Date(time) : null;
+            if (!when || !Number.isFinite(when.getTime()) || when <= now || when >= booking.endDate) {
+                return res.status(400).json({ success: false, message: 'Choose a future pickup time with a timezone before the rental ends.' });
+            }
+            changes['pickup.pending'] = { place: place.trim(), time: when, proposedBy: req.user._id };
+        } else {
+            const pending = pickup.pending;
+            if (!pending) return conflict();
+            if (String(pending.proposedBy) === String(req.user._id)) {
+                return res.status(403).json({ success: false, message: 'Only the other participant can respond to this proposal.' });
+            }
+            if (action === 'confirm') {
+                if (pending.time <= now) return res.status(409).json({ success: false, message: 'That pickup time has passed.' });
+                changes['pickup.confirmed'] = { ...pending.toObject(), confirmedBy: req.user._id };
+            }
+            changes['pickup.pending'] = null;
+        }
+
+        // Compare and update together, including bookings created before pickup fields existed.
+        const updated = await Booking.findOneAndUpdate({
+            _id: booking._id, status: booking.status, endDate: booking.endDate,
+            'pickup.revision': revision === 0 ? { $in: [0, null] } : revision
+        }, { $set: changes, $inc: { 'pickup.revision': 1 } }, { new: true, runValidators: true }).select('pickup');
+        if (!updated) return conflict();
+        return res.json({ success: true, data: updated.pickup });
+    } catch {
+        return res.status(500).json({ success: false, message: 'Could not update pickup arrangements.' });
+    }
+};
+
 // ── Status Operations ─────────────────────────────────────────────────────────
 
 /**

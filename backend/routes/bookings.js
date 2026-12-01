@@ -22,6 +22,8 @@ router.get('/lender', authenticateToken, bookingController.getLenderBookings);
 router.post('/', authenticateToken, bookingController.createBooking);
 
 // GET /api/bookings/:id
+router.get('/:id/pickup', authenticateToken, bookingController.getPickup);
+router.patch('/:id/pickup', authenticateToken, bookingController.updatePickup);
 router.get('/:id/receipt', authenticateToken, bookingController.getSettledReceipt);
 router.get('/:id', authenticateToken, bookingController.getBookingById);
 
