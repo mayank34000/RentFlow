@@ -1,15 +1,38 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Link } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import { io } from 'socket.io-client';
 import '../../css/index.css';
 import './styles/chat.css';
 import { useTheme, useScrollHide } from './useNavbarBehavior';
 import Navbar from './components/Navbar';
+import { useChatMessages, useMessageDraft } from './useChatMessages';
 import { apiRequest, API_URL } from './services/api';
 
 // ============================================================================
 // CHAT UI COMPONENT
 // ============================================================================
+
+const rentalDate = new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+
+function RentalDetails({ conversation }) {
+    const booking = conversation.booking;
+    const details = conversation.rentalSummary || booking;
+    if (!details) return <div className="chat-rental-details">Rental details unavailable</div>;
+
+    const title = details.itemTitle || booking?.listing?.title;
+    const bookingId = booking?._id || (typeof booking === 'string' ? booking : '');
+    const fallback = bookingId ? `Booking #${bookingId.slice(-6)}` : 'Rental item unavailable';
+    const start = details.startDate ? new Date(details.startDate) : null;
+    const end = details.endDate ? new Date(details.endDate) : null;
+    const hasStart = start && !Number.isNaN(start.getTime());
+    const hasEnd = end && !Number.isNaN(end.getTime());
+    let dates = 'Dates unavailable';
+    if (hasStart && hasEnd && start <= end) dates = rentalDate.formatRange(start, end);
+    else if (hasStart && !hasEnd) dates = `From ${rentalDate.format(start)}`;
+    else if (hasEnd && !hasStart) dates = `Until ${rentalDate.format(end)}`;
+
+    return <div className="chat-rental-details">{title || fallback} · {dates}</div>;
+}
 
 export default function Chat() {
     // ── Shared navbar hooks ───────────────────────────────────────────────────
@@ -24,14 +47,24 @@ export default function Chat() {
     // ── Chat API & Socket state ───────────────────────────────────────────────
     const [socket, setSocket] = useState(null);
     const [conversations, setConversations] = useState([]);
-    const [activeConversation, setActiveConversation] = useState(null);
-    const [messages, setMessages] = useState([]);
-    const [inputText, setInputText] = useState('');
+    const [searchParams, setSearchParams] = useSearchParams();
+    const requestedId = searchParams.get('conversation');
+    const activeConversation = conversations.find(conv => conv._id === requestedId);
+    const activeId = activeConversation?._id;
+    const { messages, addMessages, setHistory } = useChatMessages(activeId);
+    const { draft: inputText, setDraft: setInputText, sendDraft, sending, sendError } = useMessageDraft(activeId);
+    const receivedIds = useRef(new Set());
 
     // ── UI states ─────────────────────────────────────────────────────────────
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
-    const [isTyping, setIsTyping] = useState(false);
+    const [connectionId, setConnectionId] = useState(null);
+    const [httpFallback, setHttpFallback] = useState(false);
+    const [joinedId, setJoinedId] = useState(null);
+    const [joinError, setJoinError] = useState('');
+    const [joinAttempt, setJoinAttempt] = useState(0);
+    const roomReady = Boolean(socket?.connected && socket.id === connectionId && activeId && joinedId === activeId);
+    const canSend = roomReady || (httpFallback && !socket?.connected);
     const [typingUsers, setTypingUsers] = useState({});
 
     const messagesEndRef = useRef(null);
@@ -92,191 +125,209 @@ export default function Chat() {
         };
 
         fetchConversations();
-    }, [currentUserId]);
+    }, []);
 
     // ── Socket initialization ─────────────────────────────────────────────────
 
     useEffect(() => {
         const token = localStorage.getItem('token');
-        if (!token) return;
+        if (!token || !currentUserId) return;
 
-        // Connect to Socket.IO using JWT authentication
-        const newSocket = io(API_URL, {
-            auth: { token }
+        const client = io(API_URL || window.location.origin, { auth: { token } });
+        client.on('connect', () => {
+            setHttpFallback(false);
+            setConnectionId(client.id);
+        });
+        client.on('disconnect', () => {
+            setJoinedId(null);
+            setConnectionId(null);
+            setJoinError('');
+            setTypingUsers({});
+        });
+        client.on('connect_error', () => setHttpFallback(true));
+        setSocket(client);
+
+        return () => {
+            client.off();
+            client.disconnect();
+        };
+    }, [currentUserId]);
+
+    useEffect(() => {
+        setJoinedId(null);
+        setJoinError('');
+        if (!activeId || !connectionId || !socket?.connected) return;
+
+        let selected = true;
+        socket.timeout(10000).emit('join_conversation', { conversationId: activeId }, (err, reply) => {
+            if (!selected || socket.id !== connectionId) return;
+            if (err || !reply?.success || reply.conversationId !== activeId) {
+                setJoinError(reply?.message || 'Could not join this conversation.');
+                return;
+            }
+            setJoinedId(activeId);
+            socket.emit('mark_read', { conversationId: activeId }, result => {
+                if (selected && result?.success) {
+                    setConversations(prev => prev.map(conv =>
+                        conv._id === activeId ? { ...conv, unreadCount: 0 } : conv
+                    ));
+                }
+            });
         });
 
-        newSocket.on('connect', () => {
-            console.log('Chat socket connected:', newSocket.id);
-        });
+        return () => { selected = false; };
+    }, [socket, connectionId, activeId, joinAttempt]);
 
-        newSocket.on('connect_error', (err) => {
-            console.error('Socket connection error:', err.message);
-        });
+    useEffect(() => {
+        if (!socket) return;
 
         // Incoming message
-        newSocket.on('message', (payload) => {
-            setMessages(prev => {
-                // Deduplicate by _id to prevent double-rendering when
-                // the sender receives their own emitted message
-                if (payload._id && prev.some(m => m._id === payload._id)) {
-                    return prev;
-                }
-                return [...prev, payload];
-            });
+        const onMessage = payload => {
+            const id = payload.conversation;
+            if (!id || !payload._id || receivedIds.current.has(payload._id)) return;
+            receivedIds.current.add(payload._id);
 
-            // Auto-mark as read if we are looking at this conversation
-            if (activeConversation && payload.conversation === activeConversation._id) {
-                newSocket.emit('mark_read', { conversationId: activeConversation._id });
-            } else {
-                // Update unread count on sidebar
-                setConversations(prev => prev.map(c =>
-                    c._id === payload.conversation
-                        ? { ...c, unreadCount: (c.unreadCount || 0) + 1, lastMessage: payload, lastMessageAt: payload.createdAt }
-                        : c
-                ));
+            const incoming = String(payload.sender) !== currentUserId;
+            const isOpen = id === activeId;
+            if (isOpen) {
+                addMessages(id, [payload]);
+                if (incoming) socket.emit('mark_read', { conversationId: id });
             }
-        });
 
-        // Messages read receipt
-        newSocket.on('messages_read', ({ conversationId, readAt }) => {
-            setMessages(prev => prev.map(msg =>
-                (msg.conversation === conversationId && !msg.readAt)
-                    ? { ...msg, readAt }
-                    : msg
-            ));
-        });
+            setConversations(prev => prev.map(conv => {
+                if (conv._id !== id || conv.lastMessage?._id === payload._id) return conv;
+                const latest = !conv.lastMessageAt || payload.createdAt >= conv.lastMessageAt;
+                return {
+                    ...conv,
+                    lastMessage: latest ? payload : conv.lastMessage,
+                    lastMessageAt: latest ? payload.createdAt : conv.lastMessageAt,
+                    unreadCount: (conv.unreadCount || 0) + (incoming && !isOpen ? 1 : 0)
+                };
+            }));
+        };
+
+        const onMessagesRead = ({ conversationId, userId, readAt }) => {
+            if (userId === currentUserId) return;
+            setHistory(prev => {
+                if (!prev[conversationId]) return prev;
+                const updated = prev[conversationId].map(msg =>
+                    String(msg.sender) === currentUserId && !msg.readAt && msg.createdAt <= readAt
+                        ? { ...msg, readAt } : msg
+                );
+                return { ...prev, [conversationId]: updated };
+            });
+        };
 
         // Typing indicators
-        newSocket.on('typing_start', ({ conversationId, userId }) => {
+        const onTypingStart = ({ conversationId, userId }) => {
             setTypingUsers(prev => ({ ...prev, [`${conversationId}_${userId}`]: true }));
-        });
+        };
 
-        newSocket.on('typing_stop', ({ conversationId, userId }) => {
+        const onTypingStop = ({ conversationId, userId }) => {
             setTypingUsers(prev => {
                 const next = { ...prev };
                 delete next[`${conversationId}_${userId}`];
                 return next;
             });
-        });
-
-        setSocket(newSocket);
-
-        return () => {
-            newSocket.disconnect();
         };
-    }, [currentUserId, activeConversation]);
 
-    // Poll for new messages if socket is not connected (e.g. serverless environment)
+        socket.on('message', onMessage);
+        socket.on('messages_read', onMessagesRead);
+        socket.on('typing_start', onTypingStart);
+        socket.on('typing_stop', onTypingStop);
+        return () => {
+            socket.off('message', onMessage);
+            socket.off('messages_read', onMessagesRead);
+            socket.off('typing_start', onTypingStart);
+            socket.off('typing_stop', onTypingStop);
+        };
+    }, [socket, activeId, currentUserId]);
+
     useEffect(() => {
-        if (!activeConversation) return;
-        const interval = setInterval(async () => {
-            if (!socket || !socket.connected) {
-                try {
-                    const { data: responseData } = await apiRequest(`/api/chat/conversations/${activeConversation._id}/messages`);
-                    if (responseData?.success && Array.isArray(responseData.data)) {
-                        setMessages(prev => {
-                            if (responseData.data.length !== prev.length || responseData.data.some((m, i) => m._id !== prev[i]?._id)) {
-                                return responseData.data;
-                            }
-                            return prev;
-                        });
-                    }
-                } catch {
-                    // Suppress polling error in background
-                }
-            }
-        }, 5000);
-        return () => clearInterval(interval);
-    }, [activeConversation, socket]);
+        if (!activeId) return;
 
-    // Scroll to bottom on new messages
+        let selected = true;
+        let loadingHistory = false;
+        const loadHistory = async () => {
+            if (loadingHistory) return;
+            loadingHistory = true;
+            try {
+                const { data } = await apiRequest(`/api/chat/conversations/${activeId}/messages`);
+                if (selected && data?.success) addMessages(activeId, data.data);
+            } catch (err) {
+                if (selected) console.error('Failed to load messages:', err);
+            } finally {
+                loadingHistory = false;
+            }
+        };
+
+        loadHistory();
+        const interval = !connectionId ? setInterval(loadHistory, 5000) : null;
+        return () => {
+            selected = false;
+            clearInterval(interval);
+        };
+    }, [activeId, connectionId]);
+
     useEffect(() => {
         scrollToBottom();
     }, [messages]);
 
-    // ── Conversation selection ────────────────────────────────────────────────
-
-    const selectConversation = async (conv) => {
-        setActiveConversation(conv);
-        setMessages([]); // clear while loading
-
-        try {
-            const { data: responseData } = await apiRequest(`/api/chat/conversations/${conv._id}/messages`);
-            if (responseData?.success) {
-                setMessages(responseData.data);
-            }
-        } catch (err) {
-            console.error('Failed to load messages:', err);
-        }
-
-        // Join room & mark read
-        if (socket) {
-            socket.emit('join_conversation', { conversationId: conv._id });
-            if (conv.unreadCount > 0) {
-                socket.emit('mark_read', { conversationId: conv._id });
-                // Reset local unread count
-                setConversations(prev => prev.map(c =>
-                    c._id === conv._id ? { ...c, unreadCount: 0 } : c
-                ));
-            }
-        }
-    };
-
     // ── Sending & Typing ──────────────────────────────────────────────────────
+
+    useEffect(() => {
+        return () => {
+            if (typingTimeoutRef.current) {
+                clearTimeout(typingTimeoutRef.current);
+                typingTimeoutRef.current = null;
+                if (socket?.connected && socket.id === connectionId) {
+                    socket.emit('typing_stop', { conversationId: activeId });
+                }
+            }
+        };
+    }, [socket, activeId, connectionId]);
 
     const handleTextChange = (e) => {
         setInputText(e.target.value);
+        if (!roomReady || socket.id !== connectionId) return;
 
-        if (!socket || !activeConversation) return;
-
-        if (!isTyping) {
-            setIsTyping(true);
-            socket.emit('typing_start', { conversationId: activeConversation._id });
-        }
-
-        if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-
+        if (!typingTimeoutRef.current) socket.emit('typing_start', { conversationId: activeId });
+        clearTimeout(typingTimeoutRef.current);
         typingTimeoutRef.current = setTimeout(() => {
-            setIsTyping(false);
-            socket.emit('typing_stop', { conversationId: activeConversation._id });
+            typingTimeoutRef.current = null;
+            if (socket.connected && socket.id === connectionId) {
+                socket.emit('typing_stop', { conversationId: activeId });
+            }
         }, 1500);
     };
 
     const sendMessage = async (e) => {
         e.preventDefault();
-        const text = inputText.trim();
-        if (!text || !activeConversation) return;
+        if (!canSend) return;
 
-        if (socket && socket.connected) {
-            socket.emit('send_message', { conversationId: activeConversation._id, text }, (response) => {
-                if (!response.success) {
-                    alert('Failed to send message: ' + (response.message || 'Unknown error'));
-                }
-            });
-        } else {
-            // Graceful HTTP REST fallback for serverless / disconnected socket environments
-            try {
-                const { data: responseData } = await apiRequest(`/api/chat/conversations/${activeConversation._id}/messages`, {
-                    method: 'POST',
-                    body: { text }
-                });
-                if (responseData?.success && responseData?.data) {
-                    setMessages(prev => {
-                        if (prev.some(m => m._id === responseData.data._id)) return prev;
-                        return [...prev, responseData.data];
-                    });
-                }
-            } catch (err) {
-                alert('Failed to send message: ' + (err.message || 'Unknown error'));
-            }
-        }
-
-        setInputText('');
-        if (isTyping && socket && socket.connected) {
-            setIsTyping(false);
+        if (typingTimeoutRef.current && socket?.connected) {
+            clearTimeout(typingTimeoutRef.current);
+            typingTimeoutRef.current = null;
             socket.emit('typing_stop', { conversationId: activeConversation._id });
-            if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
         }
+
+        await sendDraft(async payload => {
+            if (socket?.connected) {
+                if (!roomReady || socket.id !== connectionId) throw new Error('Wait for the chat to reconnect.');
+                return socket.timeout(10000).emitWithAck('send_message', { conversationId: activeId, ...payload });
+            }
+            if (!httpFallback) throw new Error('Wait for the chat to reconnect.');
+            const { data } = await apiRequest(`/api/chat/conversations/${activeId}/messages`, {
+                method: 'POST', body: payload
+            });
+            return data;
+        }, saved => {
+            addMessages(activeId, [saved]);
+            setConversations(prev => prev.map(conv =>
+                conv._id === activeId && (!conv.lastMessageAt || saved.createdAt >= conv.lastMessageAt)
+                    ? { ...conv, lastMessage: saved, lastMessageAt: saved.createdAt } : conv
+            ));
+        });
     };
 
     // ── Derived display values ────────────────────────────────────────────────
@@ -319,18 +370,19 @@ export default function Chat() {
                                 {conversations.map(conv => {
                                     // Determine the "other" participant name for display
                                     const otherParticipant = conv.participants?.find(p => String(p._id) !== currentUserId);
-                                    const title = otherParticipant ? (otherParticipant.name || otherParticipant.username) : 'Chat';
+                                    const title = otherParticipant ? (otherParticipant.name || otherParticipant.username || 'Chat') : 'Chat';
                                     const initials = title.substring(0, 2).toUpperCase();
 
                                     return (
                                         <li
                                             key={conv._id}
                                             className={`conversation-item ${activeConversation?._id === conv._id ? 'active' : ''}`}
-                                            onClick={() => selectConversation(conv)}
+                                            onClick={() => setSearchParams({ conversation: conv._id }, { replace: true })}
                                         >
                                             <div className="conversation-avatar">{initials}</div>
                                             <div className="conversation-details">
                                                 <div className="conversation-name">{title}</div>
+                                                <RentalDetails conversation={conv} />
                                                 <div className="conversation-last-message">
                                                     {conv.lastMessage?.text || 'No messages yet'}
                                                 </div>
@@ -352,10 +404,7 @@ export default function Chat() {
                                 <div className="chat-header-title">
                                     {activeConversation.participants?.find(p => String(p._id) !== currentUserId)?.name || 'Conversation'}
                                 </div>
-                                <div className="chat-header-status">
-                                    {/* Mock online status or use real presence if available */}
-                                    Online
-                                </div>
+                                <RentalDetails conversation={activeConversation} />
                             </div>
 
                             <div className="messages-container">
@@ -386,6 +435,15 @@ export default function Chat() {
                             </div>
 
                             <div className="chat-input-area">
+                                {!canSend && (
+                                    <div role="status">
+                                        {joinError || 'Connecting to this conversation…'}
+                                        {joinError && (
+                                            <button type="button" onClick={() => setJoinAttempt(n => n + 1)}>Retry</button>
+                                        )}
+                                    </div>
+                                )}
+                                {sendError && <div role="alert">{sendError}</div>}
                                 <form className="chat-input-form" onSubmit={sendMessage}>
                                     <input
                                         type="text"
@@ -394,7 +452,7 @@ export default function Chat() {
                                         value={inputText}
                                         onChange={handleTextChange}
                                     />
-                                    <button type="submit" className="btn-send" disabled={!inputText.trim()}>
+                                    <button type="submit" className="btn-send" disabled={!inputText.trim() || !canSend || sending}>
                                         Send
                                     </button>
                                 </form>
@@ -406,7 +464,9 @@ export default function Chat() {
                                 <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
                             </svg>
                             <h3>Your Messages</h3>
-                            <p>Select a conversation from the sidebar to start chatting.</p>
+                            <p>{requestedId && !loading && !error
+                                ? 'This conversation is unavailable. Select another conversation from the sidebar.'
+                                : 'Select a conversation from the sidebar to start chatting.'}</p>
                         </div>
                     )}
                 </div>

@@ -5,6 +5,7 @@ const jwt = require('jsonwebtoken');
 
 const Conversation = require('../models/Conversation');
 const Message = require('../models/Message');
+const saveChatMessage = require('../utils/saveChatMessage');
 
 module.exports = function (io) {
     const presenceMap = new Map();
@@ -125,6 +126,8 @@ module.exports = function (io) {
         );
 
         const userId = socket.user._id;
+
+        socket.join(`user:${userId}`);
 
         // Track user's active socket connections
         if (!presenceMap.has(userId)) {
@@ -399,59 +402,18 @@ module.exports = function (io) {
                     });
                 }
 
-                // Save message
-                const message = await Message.create({
-                    conversation: conversationId,
-                    sender: socket.user._id,
-                    text
-                });
-
-                // Update conversation metadata
-                try {
-                    await Conversation.findByIdAndUpdate(
-                        conversationId,
-                        {
-                            $set: {
-                                lastMessage: message._id,
-                                lastMessageAt:
-                                    message.createdAt
-                            }
-                        }
-                    );
-                } catch (metaErr) {
-                    logDev(
-                        `[Socket] Safe error: Failed to update conversation metadata: ${metaErr.message}`
-                    );
-                }
-
-                // Message payload
-                const deliveryPayload = {
-                    _id: String(message._id),
-                    conversation: String(
-                        message.conversation
-                    ),
-                    sender: String(message.sender),
-                    text: message.text,
-                    createdAt: message.createdAt
-                };
-
-                // Send message to everyone in room
-                io.to(room).emit(
-                    'message',
-                    deliveryPayload
+                const message = await saveChatMessage(
+                    io, conversation.participants, conversationId, socket.user._id, text, payload.messageId
                 );
-
-                // Acknowledge sender
-                return cb({
-                    success: true,
-                    message: deliveryPayload
-                });
-
+                return cb({ success: true, message });
             } catch (err) {
                 logDev(
                     `[Socket] Error sending message: ${err.message}`
                 );
 
+                if (err.status === 400 || err.status === 409) {
+                    return cb({ success: false, message: err.message });
+                }
                 if (
                     err.name === 'ValidationError'
                 ) {

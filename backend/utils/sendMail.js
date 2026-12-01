@@ -44,14 +44,15 @@ exports.sendMail = async (options, transporterOverride = null) => {
 
     try {
         await transporter.sendMail({
-            from: process.env.MAIL_FROM || 'no-reply@rentflow.com',
+            from: options.from || process.env.MAIL_FROM || 'no-reply@rentflow.com',
             to: options.to,
             subject: options.subject,
-            text: options.text
+            text: options.text,
+            attachments: options.attachments
         });
         return { sent: true };
     } catch (err) {
         console.error('[Mail] Failed to send email (SMTP error).');
-        return { sent: false, reason: 'send_failed' };
+        return { sent: false, reason: 'send_failed', definitelyNotSent: ['EAUTH', 'EDNS', 'ECONNECTION'].includes(err.code) || err.responseCode >= 400 };
     }
 };

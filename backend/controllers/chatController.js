@@ -4,6 +4,8 @@ const mongoose = require('mongoose');
 const Conversation = require('../models/Conversation');
 const Message = require('../models/Message');
 const Booking = require('../models/Booking');
+const Listing = require('../models/Listing');
+const saveChatMessage = require('../utils/saveChatMessage');
 
 exports.getOrCreateConversation = async (req, res) => {
     try {
@@ -166,8 +168,21 @@ exports.getMyConversations = async (req, res) => {
             });
         }
 
+        const listingIds = conversations.map(conv => conv.booking?.listing).filter(Boolean);
+        const listings = listingIds.length
+            ? await Listing.find({ _id: { $in: listingIds } }).select('title').lean()
+            : [];
+        const titles = new Map(listings.map(listing => [String(listing._id), listing.title]));
+
         const data = conversations.map(doc => {
             const conv = doc.toObject ? doc.toObject() : doc;
+            if (conv.booking) {
+                conv.rentalSummary = {
+                    itemTitle: conv.booking.itemTitle || titles.get(String(conv.booking.listing)) || null,
+                    startDate: conv.booking.startDate || null,
+                    endDate: conv.booking.endDate || null
+                };
+            }
             conv.unreadCount = unreadCountsMap[String(conv._id)] || 0;
             return conv;
         });
@@ -296,21 +311,19 @@ exports.sendMessage = async (req, res) => {
             });
         }
 
-        const message = await Message.create({
-            conversation: conversationId,
-            sender: req.user._id,
-            text: text.trim()
-        });
-
-        conversation.lastMessage = message._id;
-        conversation.lastMessageAt = message.createdAt || new Date();
-        await conversation.save();
+        const message = await saveChatMessage(
+            req.app.get('io'), conversation.participants, conversationId,
+            req.user._id, text.trim(), req.body.messageId
+        );
 
         return res.status(201).json({
             success: true,
             message
         });
     } catch (err) {
+        if (err.status === 400 || err.status === 409 || err.name === 'ValidationError') {
+            return res.status(err.status || 400).json({ success: false, message: err.message });
+        }
         return res.status(500).json({
             success: false,
             message: 'Internal server error'

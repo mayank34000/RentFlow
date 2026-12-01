@@ -6,21 +6,20 @@
  * Represents a single rental transaction between a renter and a lender
  * for a specific listing over a date range.
  *
- * SCOPE NOTES (what this file intentionally does NOT contain):
- *  - No date business validation (endDate > startDate, min/max duration, past-date
- *    checks). Those rules live in the booking controller (Task 3).
- *  - No availability / overlap checking. The controller queries bookings whose
- *    status is NOT 'Cancelled' or 'Rejected' before creating a new one.
- *  - No lifecycle auto-transitions (e.g. Active → Completed). The controller
- *    handles status changes on read or explicit action.
- *  - No User.js or Listing.js are required here; the refs 'User' and 'Listing'
- *    are string identifiers that Mongoose resolves at query time when those
- *    models are registered (by whoever owns them on the team).
+ * The controller validates rental dates and excludes Cancelled, Rejected and
+ * Expired bookings from availability checks. It also applies lifecycle changes.
  */
 
 const mongoose = require('mongoose');
 
 // ── Schema ────────────────────────────────────────────────────────────────────
+
+const pickupPlanSchema = new mongoose.Schema({
+    place: { type: String, required: true, trim: true, maxlength: 200 },
+    time: { type: Date, required: true },
+    proposedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    confirmedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
+}, { _id: false });
 
 const bookingSchema = new mongoose.Schema(
     {
@@ -52,6 +51,23 @@ const bookingSchema = new mongoose.Schema(
         endDate: {
             type: Date,
             required: true,
+        },
+
+        extensions: [{
+            from: Date,
+            until: Date,
+            extraDays: Number,
+            subtotalPaise: Number,
+            feePaise: Number,
+            status: { type: String, enum: ['Requested', 'Approved', 'Declined', 'Withdrawn', 'Paid'] },
+            paymentStatus: { type: String, enum: ['Unpaid', 'Insufficient funds', 'Paid'] },
+            paidAt: Date
+        }],
+
+        pickup: {
+            revision: { type: Number, default: 0 },
+            pending: { type: pickupPlanSchema, default: null },
+            confirmed: { type: pickupPlanSchema, default: null }
         },
 
         // ── Financials ────────────────────────────────────────────────────────
@@ -127,6 +143,20 @@ const bookingSchema = new mongoose.Schema(
             default: null,
         },
 
+        approvalEmailRetryAt: { type: Date, default: null },
+        paymentReceiptRetryAt: { type: Date, default: null },
+        paymentReceiptSentAt: Date,
+        paymentReceiptSnapshot: { type: mongoose.Schema.Types.Mixed, select: false },
+        paymentReceiptMessage: { type: mongoose.Schema.Types.Mixed, select: false },
+        paymentReceiptFirstAttemptAt: { type: Date, select: false },
+        receiptEmailRetryAt: { type: Date, default: null },
+        receiptEmailSentAt: { type: Date, default: null },
+        // Save the exact message for retries with the same provider idempotency key.
+        receiptEmailMessage: { type: mongoose.Schema.Types.Mixed, select: false },
+        receiptEmailFirstAttemptAt: { type: Date, select: false },
+
+        approvalEmailSentAt: { type: Date, default: null },
+
         // ── Status Machine ────────────────────────────────────────────────────
         // Allowed transitions (enforced by the controller, not here):
         //   Pending  → Approved  (lender approves)
@@ -171,6 +201,11 @@ const bookingSchema = new mongoose.Schema(
         },
 
         // ── Return Condition (Phase 2 — Multer upload) ────────────────────────
+        pickupConditionAt: { type: Date, default: null },
+        pickupConditionNote: { type: String, maxlength: 500 },
+        pickupPhotoType: String,
+        pickupPhoto: { type: Buffer, select: false },
+
         returnPhoto: {
             type: String,
             default: null,
@@ -212,6 +247,9 @@ const bookingSchema = new mongoose.Schema(
 // ── Indexes ───────────────────────────────────────────────────────────────────
 
 // Fast lookup: "show me all bookings made by this renter, newest first"
+bookingSchema.index({ paymentReceiptRetryAt: 1 }, { partialFilterExpression: { paymentReceiptRetryAt: { $type: 'date' } } });
+bookingSchema.index({ receiptEmailRetryAt: 1 }, { partialFilterExpression: { receiptEmailRetryAt: { $type: 'date' } } });
+
 bookingSchema.index({ renter: 1, createdAt: -1 });
 
 // Fast lookup: "show me all bookings on my listings, filtered by status"

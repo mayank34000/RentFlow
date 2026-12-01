@@ -1,5 +1,6 @@
+import { formatCost, costRows, renderReceipt } from '../../../backend/utils/receiptPdf.mjs';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import '../../css/index.css';
 import './styles/booking-history.css';
 import { useTheme, useScrollHide } from './useNavbarBehavior';
@@ -30,6 +31,114 @@ function formatDate(dateString) {
     }
 }
 
+function createRentalPdf(orientation) {
+    const Pdf = window.jspdf?.jsPDF || window.jsPDF || window.jspdf;
+    if (!Pdf) throw new Error('The PDF library could not load. Refresh the page and try again.');
+    return new Pdf({ unit: 'mm', format: 'a4', orientation });
+}
+
+function saveBookingHistory(bookings) {
+    const now = new Date();
+    const closed = ['Completed', 'Cancelled', 'Rejected', 'Expired', 'Returned'];
+    const past = bookings.filter(b => closed.includes(b.status) || new Date(b.endDate) <= now);
+    if (!past.length) return false;
+
+    const doc = createRentalPdf('landscape');
+    const left = 14;
+    const right = 283;
+    const bottom = 194;
+    const money = paise => formatCost(paise).replace('₹', 'Rs. ');
+    const totals = { amountPaidPaise: 0, depositReturnedPaise: 0, finalCostPaise: 0 };
+    let incomplete = 0;
+    let y;
+
+    function pageHeader() {
+        doc.setFillColor(26, 26, 46);
+        doc.rect(0, 0, 297, 24, 'F');
+        doc.setFont('helvetica', 'bold');
+        doc.setTextColor(255);
+        doc.setFontSize(16);
+        doc.text('RentFlow', left, 15);
+        doc.text('Booking history', right, 15, { align: 'right' });
+        doc.setTextColor(55, 65, 81);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+        doc.text(`${past.length} past bookings   |   Generated ${formatDate(now.toISOString())}`, left, 33);
+        doc.text(`Page ${doc.getNumberOfPages()}`, right, 33, { align: 'right' });
+        doc.setFillColor(238, 241, 250);
+        doc.rect(left - 2, 38, right - left + 4, 10, 'F');
+        doc.setFont('helvetica', 'bold');
+        doc.text('Item / booking ID', left, 44.5);
+        doc.text('Rental dates', 95, 44.5);
+        doc.text('Status', 147, 44.5);
+        doc.text('Amount paid', 197, 44.5, { align: 'right' });
+        doc.text('Deposit returned', 237, 44.5, { align: 'right' });
+        doc.text('Final rental cost', right, 44.5, { align: 'right' });
+        y = 55;
+    }
+
+    function fitRow(height) {
+        if (y + height > bottom) {
+            doc.addPage();
+            pageHeader();
+        }
+    }
+
+    pageHeader();
+    for (const booking of past) {
+        const { costs } = booking;
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+        const title = doc.splitTextToSize(booking.itemTitle.replace(/\s+/g, ' ').trim(), 76);
+        const dates = [booking.startDate, booking.endDate].map(date => formatDate(date) || 'Unavailable');
+        const final = costs.finalCostPaise == null ? costs.state : money(costs.finalCostPaise);
+        const finalLines = doc.splitTextToSize(final, 40);
+        const height = 5 * Math.max(title.length + 1, dates.length, finalLines.length) + 6;
+        fitRow(height);
+        doc.setFont('helvetica', 'normal');
+        doc.setTextColor(31, 41, 55);
+        if (/[^\u0020-\u00ff]/u.test(booking.itemTitle)) {
+            // The built-in PDF font lacks many scripts. Let the browser draw these item names.
+            const canvas = document.createElement('canvas');
+            canvas.width = 912;
+            canvas.height = title.length * 60;
+            const ctx = canvas.getContext('2d');
+            ctx.font = '38px sans-serif';
+            ctx.fillStyle = '#1f2937';
+            title.forEach((line, index) => ctx.fillText(line, 0, 40 + index * 60, canvas.width));
+            doc.addImage(canvas.toDataURL('image/png'), 'PNG', left, y - 3.3, 76, title.length * 5);
+        } else {
+            doc.text(title, left, y);
+        }
+        doc.setFontSize(8);
+        doc.text(booking.id, left, y + 5 * title.length);
+        doc.setFontSize(9);
+        doc.text(dates, 95, y);
+        doc.text(booking.status, 147, y);
+        doc.text(money(costs.amountPaidPaise), 197, y, { align: 'right' });
+        doc.text(money(costs.depositReturnedPaise), 237, y, { align: 'right' });
+        doc.text(finalLines, right, y, { align: 'right' });
+        if (Object.keys(totals).some(key => costs[key] == null)) incomplete++;
+        for (const key of Object.keys(totals)) totals[key] += costs[key] ?? 0;
+        y += height;
+        doc.setDrawColor(221, 226, 235);
+        doc.line(left, y - 5, right, y - 5);
+    }
+
+    fitRow(incomplete ? 15 : 7);
+    doc.setFont('helvetica', 'bold');
+    doc.text('Recorded totals', left, y);
+    doc.text(money(totals.amountPaidPaise), 197, y, { align: 'right' });
+    doc.text(money(totals.depositReturnedPaise), 237, y, { align: 'right' });
+    doc.text(money(totals.finalCostPaise), right, y, { align: 'right' });
+    if (incomplete) {
+        doc.setFont('helvetica', 'normal');
+        doc.text(`Unknown amounts are excluded from their column totals (${incomplete} affected booking${incomplete === 1 ? '' : 's'}).`, left, y + 7);
+    }
+    doc.save('rentflow_booking_history.pdf');
+    return true;
+}
+
 function getCategoryFallback(category) {
     const cat = (category || '').toLowerCase();
     if (cat.includes('elect') || cat.includes('gadget') || cat.includes('device') || cat.includes('camera')) return '/assets/electronics-clean.jpg';
@@ -48,6 +157,166 @@ function resolveImageUrl(img, category) {
     if (img.startsWith('/uploads')) return `${API_URL}${img}`;
     if (img.startsWith('uploads/')) return `${API_URL}/${img}`;
     return img;
+}
+
+function RentalExtension({ item, borrowing, refresh }) {
+    const [until, setUntil] = useState('');
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [checkout, setCheckout] = useState(null);
+    const [pendingProof, setPendingProof] = useState(null);
+    const latest = item.extensions.at(-1);
+    const open = latest && ['Requested', 'Approved'].includes(latest.status);
+    const active = item.status === 'Active' && item.paymentStatus === 'PAID' &&
+        item.fundsState === 'HELD' && new Date(item.endDate) > Date.now();
+    if (!latest && !(borrowing && active)) return null;
+
+    const amount = latest ? latest.subtotalPaise + latest.feePaise : 0;
+    const path = `/api/bookings/${item.id}/extensions/${latest?._id}`;
+    async function choosePayment() {
+        setBusy(true);
+        setError('');
+        try {
+            const { data } = await apiRequest('/api/wallet?limit=1');
+            setCheckout({ extensionId: latest._id, balance: data.data.wallet.balancePaise });
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    async function verify(proof) {
+        setPendingProof({ extensionId: latest._id, proof });
+        setBusy(true);
+        setError('');
+        try {
+            await apiRequest(path + '/verify', { method: 'POST', body: proof });
+            setPendingProof(null);
+            setCheckout(null);
+            await refresh();
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    async function openGateway(useWallet) {
+        setBusy(true);
+        setError('');
+        try {
+            if (!window.Razorpay) throw new Error('Razorpay is unavailable. Refresh the page and try again.');
+            const { data } = await apiRequest(path + '/order', { method: 'POST', body: { useWallet } });
+            const order = data.data;
+            const checkout = new window.Razorpay({ key: order.keyId, order_id: order.orderId, amount: order.amount,
+                currency: order.currency, name: 'RentFlow', description: 'Rental extension: ' + item.itemTitle,
+                handler: verify, modal: { ondismiss: () => setBusy(false) } });
+            checkout.open();
+        } catch (err) {
+            setError(err.message);
+            setBusy(false);
+        }
+    }
+
+    async function submit(action) {
+        setBusy(true);
+        setError('');
+        try {
+            const path = `/api/bookings/${item.id}/extensions`;
+            if (action === 'request') {
+                await apiRequest(path, { method: 'POST', body: { until: new Date(until).toISOString() } });
+            } else if (action === 'pay') {
+                await apiRequest(`${path}/${latest._id}/pay`, { method: 'POST' });
+            } else {
+                await apiRequest(`${path}/${latest._id}`, { method: 'PATCH', body: { action } });
+            }
+            await refresh();
+        } catch (err) {
+            setError(err.message || 'Could not update the extension.');
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    return (
+        <details className="rental-extension">
+            <summary>Rental extension{open ? ` · ${latest.status}` : ''}</summary>
+            {latest && <div>
+                <p>{formatDate(latest.from)} to {formatDate(latest.until)}</p>
+                <p>Extra rent {formatCost(latest.subtotalPaise)} + fee {formatCost(latest.feePaise)}
+                    {' = '}{formatCost(latest.subtotalPaise + latest.feePaise)}</p>
+                <p>{latest.status} · Payment: {latest.paymentStatus}</p>
+            </div>}
+            {active && borrowing && !open && <form onSubmit={e => { e.preventDefault(); submit('request'); }}>
+                <label>Requested end time <input type="datetime-local" required value={until}
+                    onChange={e => setUntil(e.target.value)} /></label>
+                <button className="btn-receipt" disabled={busy}>Request extension</button>
+            </form>}
+            {active && !borrowing && latest?.status === 'Requested' && <>
+                <button type="button" className="btn-receipt" disabled={busy} onClick={() => submit('approve')}>Approve extension</button>
+                <button type="button" className="btn-receipt" disabled={busy} onClick={() => submit('decline')}>Decline extension</button>
+            </>}
+            {active && borrowing && latest?.status === 'Approved' && (
+                checkout?.extensionId !== latest._id
+                    ? <button type="button" className="btn-primary" disabled={busy} onClick={choosePayment}>Pay {formatCost(amount)}</button>
+                    : <div aria-label="Extension payment options">
+                        <p>Available wallet balance: {formatCost(checkout.balance)}</p>
+                        {pendingProof?.extensionId === latest._id
+                            ? <button type="button" className="btn-primary" disabled={busy} onClick={() => verify(pendingProof.proof)}>Retry verification</button>
+                            : <>
+                                <button type="button" className="btn-receipt" disabled={busy || checkout.balance < amount}
+                                    onClick={() => submit('pay')}>Pay {formatCost(amount)} from wallet</button>
+                                {checkout.balance > 0 && amount - checkout.balance >= 100 &&
+                                    <button type="button" className="btn-receipt" disabled={busy} onClick={() => openGateway(true)}>
+                                        Use wallet + pay {formatCost(amount - checkout.balance)} via Razorpay
+                                    </button>}
+                                {amount >= 100 && <button type="button" className="btn-primary" disabled={busy} onClick={() => openGateway(false)}>
+                                    Pay {formatCost(amount)} via Razorpay
+                                </button>}
+                            </>}
+                    </div>
+            )}
+            {active && borrowing && open &&
+                <button type="button" className="btn-receipt" disabled={busy} onClick={() => submit('withdraw')}>Withdraw request</button>}
+            {error && <p role="alert">{error}</p>}
+        </details>
+    );
+}
+
+function ConditionComparison({ bookingId }) {
+    const [open, setOpen] = useState(false);
+    const [records, setRecords] = useState(null);
+    const [error, setError] = useState('');
+    useEffect(() => {
+        if (!open) return;
+        let selected = true;
+        setRecords(null);
+        setError('');
+        apiRequest(`/api/bookings/${bookingId}/condition`).then(({ data }) => {
+            if (selected) setRecords(data.data);
+        }).catch(err => { if (selected) setError(err.message); });
+        return () => { selected = false; };
+    }, [open, bookingId]);
+    return (
+        <details onToggle={e => setOpen(e.currentTarget.open)}>
+            <summary>Item condition</summary>
+            {open && (error ? <p role="alert">{error}</p> : !records ? <p>Loading records…</p> : (
+                <div className="condition-comparison">
+                    {[['Pickup', records.pickup], ['Return', records.returned]].map(([title, record]) => (
+                        <section key={title}>
+                            <strong>{title}</strong>
+                            {record ? <>
+                                <p>{record.at && formatDate(record.at)}</p>
+                                {record.photo ? <img src={record.photo} alt={title + ' condition'} /> : <p>Photo unavailable</p>}
+                                <p>{record.note || 'No note recorded.'}</p>
+                            </> : <p>No {title.toLowerCase()} record.</p>}
+                        </section>
+                    ))}
+                </div>
+            ))}
+        </details>
+    );
 }
 
 /**
@@ -81,19 +350,10 @@ function mapBookingToUI(booking) {
         startDate: booking.startDate,
         endDate: booking.endDate,
         duration: booking.totalDays,
-        rate: booking.pricePerDay,
-        subtotal: booking.subtotal,
-        deposit: booking.securityDeposit,
-        platformFee: (booking.platformFee && booking.platformFee > 0)
-            ? booking.platformFee
-            : Math.round((booking.subtotal || 0) * 0.02),
-        grandTotal: (() => {
-            const fee = (booking.platformFee && booking.platformFee > 0)
-                ? booking.platformFee
-                : Math.round((booking.subtotal || 0) * 0.02);
-            const expected = (booking.subtotal || 0) + fee + (booking.securityDeposit || 0);
-            return (booking.total && booking.total >= expected) ? booking.total : expected;
-        })(),
+        costs: booking.costs,
+        quotePaise: booking.status === 'Pending' ? Math.round(booking.total * 100)
+            : (booking.rentalPaise || Math.round((booking.subtotal || 0) * 100))
+            + (booking.depositPaise || Math.round((booking.securityDeposit || 0) * 100)),
         status: booking.status,
         paymentStatus: booking.paymentStatus || 'UNPAID',
         paymentDueAt: booking.paymentDueAt || null,
@@ -101,6 +361,8 @@ function mapBookingToUI(booking) {
         depositPaise: booking.depositPaise || 0,
         fundsState: booking.fundsState || 'NONE',
         createdAt: booking.createdAt,
+        extensions: booking.extensions || [],
+        pickupConditionAt: booking.pickupConditionAt,
         returnedAt: booking.returnedAt || null,
         disputeReason: booking.disputeReason || '',
         completedAt: booking.completedAt || null,
@@ -110,6 +372,32 @@ function mapBookingToUI(booking) {
 // ============================================================================
 // COMPONENT
 // ============================================================================
+
+function PendingSettlementNote({ costs }) {
+    if (costs?.state !== 'Awaiting settlement' || costs.finalCostPaise != null) return null;
+    const charges = costs.rentalChargePaise + costs.feePaise;
+    return (
+        <p className="receipt-settlement-note">
+            Rental charge including platform fee: <strong>{formatCost(charges)}</strong>.{' '}
+            {costs.depositCollectedPaise > 0
+                ? 'The final cost will reflect any refunds or deposit deductions after settlement.'
+                : 'The final cost will appear after settlement.'}
+        </p>
+    );
+}
+
+function historyGroup(booking) {
+    if (booking.status === 'Approved' && booking.paymentStatus !== 'PAID') return 'Pending';
+    if (['Pending', 'Approved', 'Active', 'Returned', 'Completed'].includes(booking.status)) return booking.status;
+    return 'Other';
+}
+
+const historyTabs = {
+    borrowing: { All: 'All rentals', Pending: 'Pending', Approved: 'Ready to start', Active: 'Active rentals',
+        Returned: 'Awaiting inspection', Completed: 'Completed', Other: 'Other' },
+    lending: { All: 'All lending requests', Pending: 'Pending requests & payments', Approved: 'Ready for handover',
+        Active: 'On loan', Returned: 'Returns to inspect', Completed: 'Closed loans', Other: 'Other requests' }
+};
 
 export default function BookingHistory() {
     // ── Shared hooks ──────────────────────────────────────────────────────────
@@ -122,10 +410,12 @@ export default function BookingHistory() {
     const [showProfileMenu, setShowProfileMenu] = useState(false);
 
     // ── Booking state ─────────────────────────────────────────────────────────
-    const allBookingsRef = useRef([]);
+    const [bookings, setBookings] = useState([]);
+    const activeMode = useRef('borrowing');
+    const latestRequest = useRef(0);
     const [viewMode, setViewMode] = useState('borrowing'); // 'borrowing' | 'lending'
     const [currentFilter, setCurrentFilter] = useState('All');
-    const [displayedOrders, setDisplayedOrders] = useState([]);
+    const displayedOrders = currentFilter === 'All' ? bookings : bookings.filter(b => historyGroup(b) === currentFilter);
 
     // ── Action feedback state ─────────────────────────────────────────────────
     const [actionLoading, setActionLoading] = useState({});
@@ -137,14 +427,22 @@ export default function BookingHistory() {
     const [isLoading, setIsLoading] = useState(true);
     const [apiError, setApiError] = useState('');
 
-    // ── Stats state ───────────────────────────────────────────────────────────
-    const [stats, setStats] = useState({ total: 0, active: 0, completed: 0, returned: 0, pending: 0, spent: 0 });
+    const stats = {
+        total: bookings.length,
+        pending: bookings.filter(b => historyGroup(b) === 'Pending').length,
+        active: bookings.filter(b => b.status === 'Active').length,
+        returned: bookings.filter(b => b.status === 'Returned').length,
+        completed: bookings.filter(b => b.status === 'Completed').length,
+        spent: bookings.reduce((sum, b) => sum + (b.costs.finalCostPaise ?? 0), 0)
+    };
 
     // ── Countdown state (map: bookingId → string) ─────────────────────────────
     const [countdowns, setCountdowns] = useState({});
 
     // ── Receipt modal state ───────────────────────────────────────────────────
-    const [receiptModal, setReceiptModal] = useState({ show: false, booking: null });
+    const [cardReceipt, setReceiptModal] = useState({ show: false, booking: null });
+    const [exportingHistory, setExportingHistory] = useState(false);
+    const [historyNotice, setHistoryNotice] = useState('');
     const [pdfGenerating, setPdfGenerating] = useState(false);
 
     // ── Return modal state ────────────────────────────────────────────────────
@@ -152,7 +450,6 @@ export default function BookingHistory() {
 
     // ── Payment modal state (Pay After Seller Approval) ───────────────────────
     const [paymentModal, setPaymentModal] = useState({
-        show: false,
         booking: null,
         quote: null,
         loading: false,
@@ -162,39 +459,52 @@ export default function BookingHistory() {
     });
 
     const navigate = useNavigate();
+    const [searchParams, setSearchParams] = useSearchParams();
+    const paymentId = searchParams.get('pay')?.toLowerCase() ?? null;
+    const receiptId = paymentId === null ? searchParams.get('receipt') : null;
+    const [linkedReceipt, setLinkedReceipt] = useState(null);
+    const receiptModal = receiptId === null ? cardReceipt : {
+        show: true,
+        ...(linkedReceipt?.id === receiptId ? linkedReceipt : { message: 'Loading receipt…' })
+    };
+
+    function closeReceipt() {
+        setReceiptModal({ show: false, booking: null });
+        if (receiptId !== null) {
+            const next = new URLSearchParams(searchParams);
+            next.delete('receipt');
+            setSearchParams(next, { replace: true });
+        }
+    }
+
+    useEffect(() => {
+        if (receiptId === null || !isLoggedIn) return;
+        let selected = true;
+        setLinkedReceipt(null);
+        async function loadReceipt() {
+            try {
+                if (!/^[a-f0-9]{24}$/i.test(receiptId)) throw new Error('Invalid receipt link.');
+                const { data } = await apiRequest(`/api/bookings/${receiptId}/receipt`);
+                if (selected) setLinkedReceipt({ id: receiptId, booking: mapBookingToUI(data.data) });
+            } catch (err) {
+                if (!selected) return;
+                if (err.status === 401) {
+                    navigate('/login', { replace: true, state: { receiptBookingId: receiptId } });
+                } else {
+                    setLinkedReceipt({ id: receiptId, message: err.message || 'Could not load the receipt.' });
+                }
+            }
+        }
+        loadReceipt();
+        return () => { selected = false; };
+    }, [receiptId, isLoggedIn, navigate]);
+    const [openingChatId, setOpeningChatId] = useState(null);
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    const OTHER_STATUSES = ['Rejected', 'Cancelled', 'Expired', 'Overdue', 'Disputed'];
-
-    const calcStats = useCallback((bookings) => {
-        const activeCount    = bookings.reduce((c, b) => b.status === 'Active'    ? c + 1 : c, 0);
-        const completedCount = bookings.reduce((c, b) => b.status === 'Completed' ? c + 1 : c, 0);
-        const returnedCount  = bookings.reduce((c, b) => b.status === 'Returned'  ? c + 1 : c, 0);
-        const pendingCount   = bookings.reduce((c, b) => b.status === 'Pending'   ? c + 1 : c, 0);
-        const totalSpent     = bookings.reduce((s, b) => !['Cancelled', 'Rejected', 'Expired'].includes(b.status) ? s + (b.grandTotal || 0) : s, 0);
-
-        setStats({
-            total:     bookings.length,
-            active:    activeCount,
-            completed: completedCount,
-            returned:  returnedCount,
-            pending:   pendingCount,
-            spent:     totalSpent
-        });
-    }, []);
-
-    const buildDisplayedOrders = useCallback((bookings, filter) => {
-        if (filter === 'All') {
-            setDisplayedOrders(bookings);
-        } else if (filter === 'Other') {
-            setDisplayedOrders(bookings.filter(b => OTHER_STATUSES.includes(b.status)));
-        } else {
-            setDisplayedOrders(bookings.filter(b => b.status === filter));
-        }
-    }, []);
-
     const loadData = useCallback(async (mode) => {
+        if (mode !== activeMode.current) return;
+        const request = ++latestRequest.current;
         setIsLoading(true);
         setApiError('');
         setActionMessage('');
@@ -206,12 +516,9 @@ export default function BookingHistory() {
                 ? responseData.data
                 : Array.isArray(responseData) ? responseData : [];
 
-            const mapped = rawBookings.map(mapBookingToUI);
-            allBookingsRef.current = mapped;
-
-            calcStats(mapped);
-            buildDisplayedOrders(mapped, currentFilter);
+            if (request === latestRequest.current) setBookings(rawBookings.map(mapBookingToUI));
         } catch (err) {
+            if (request !== latestRequest.current) return;
             if (err.name === 'TypeError' && err.message.includes('fetch')) {
                 setApiError('Cannot reach the server. Please try again.');
             } else if (err.status === 401) {
@@ -221,12 +528,11 @@ export default function BookingHistory() {
             } else {
                 setApiError(err.message || 'Unable to load bookings.');
             }
-            allBookingsRef.current = [];
-            setDisplayedOrders([]);
+            setBookings([]);
         } finally {
-            setIsLoading(false);
+            if (request === latestRequest.current) setIsLoading(false);
         }
-    }, [currentFilter, calcStats, buildDisplayedOrders]);
+    }, []);
 
     // Existing hook 1: Initial auth check and data load
     useEffect(() => {
@@ -244,27 +550,19 @@ export default function BookingHistory() {
                 localStorage.removeItem('token');
                 localStorage.removeItem('user');
                 setIsLoggedIn(false);
-                navigate('/login');
+                navigate('/login', { replace: true, state: { paymentBookingId: paymentId, receiptBookingId: receiptId } });
                 return;
             }
-            loadData('borrowing');
+            if (paymentId === null && receiptId === null) loadData(activeMode.current);
         } else {
-            navigate('/login');
+            navigate('/login', { replace: true, state: { paymentBookingId: paymentId, receiptBookingId: receiptId } });
         }
-    }, [loadData, navigate]);
-
-    // Existing hook 2: Re-compute displayed orders when filter changes
-    useEffect(() => {
-        if (!isLoading && !apiError) {
-            buildDisplayedOrders(allBookingsRef.current, currentFilter);
-        }
-    }, [currentFilter, isLoading, apiError, buildDisplayedOrders]);
+    }, [loadData, navigate, paymentId, receiptId]);
 
     // ── Countdown timer ───────────────────────────────────────────────────────
 
     useEffect(() => {
         const tick = () => {
-            const bookings = allBookingsRef.current;
             const newCountdowns = {};
 
             bookings.forEach(item => {
@@ -301,17 +599,39 @@ export default function BookingHistory() {
             setCountdowns(newCountdowns);
         };
 
+        tick();
         const intervalId = setInterval(tick, 1000);
         return () => clearInterval(intervalId);
-    }, []);
+    }, [bookings]);
 
     // ── Mode Switch & Lifecycle Action Handlers (Stage 3) ───────────────────
 
     const handleModeChange = (mode) => {
         if (mode === viewMode) return;
+        activeMode.current = mode;
+        setBookings([]);
         setViewMode(mode);
         setCurrentFilter('All');
         loadData(mode);
+    };
+
+    const openBookingChat = async (bookingId) => {
+        setOpeningChatId(bookingId);
+        setActionError(prev => ({ ...prev, [bookingId]: '' }));
+        try {
+            const { data } = await apiRequest('/api/chat/conversations', {
+                method: 'POST',
+                body: { bookingId }
+            });
+            if (!data?.success || !data.data?._id) {
+                throw new Error(data?.message || 'Could not open this conversation.');
+            }
+            navigate(`/chat?conversation=${encodeURIComponent(data.data._id)}`);
+        } catch (err) {
+            setActionError(prev => ({ ...prev, [bookingId]: err.message || 'Could not open this conversation.' }));
+        } finally {
+            setOpeningChatId(null);
+        }
     };
 
     const handleCancelBooking = async (bookingId) => {
@@ -339,8 +659,8 @@ export default function BookingHistory() {
         try {
             const { data } = await apiRequest(`/api/bookings/${bookingId}/approve`, { method: 'PATCH' });
             if (data?.success) {
-                setActionMessage('Booking approved successfully. Conflicting pending requests were auto-rejected.');
-                loadData(viewMode);
+                await loadData(viewMode);
+                setActionMessage('Booking approved successfully.');
             } else {
                 setActionError(prev => ({ ...prev, [bookingId]: data?.message || 'Failed to approve.' }));
             }
@@ -392,52 +712,84 @@ export default function BookingHistory() {
 
     // ── Payment Handlers (Pay After Seller Approval) ───────────────────────
 
-    const handleOpenPaymentModal = async (item) => {
-        setPaymentModal({ show: true, booking: item, quote: null, loading: true, actionLoading: false, error: '', success: '' });
-        try {
-            const res = await getBookingPaymentQuote(item.id);
-            if (res?.success && res?.data) {
-                setPaymentModal(prev => ({ ...prev, quote: res.data, loading: false }));
-            } else {
-                setPaymentModal(prev => ({ ...prev, loading: false, error: res?.message || 'Failed to fetch quote.' }));
-            }
-        } catch (err) {
-            setPaymentModal(prev => ({ ...prev, loading: false, error: err.message || 'Error connecting to payment service.' }));
+    const closePaymentModal = useCallback(() => {
+        setSearchParams(prev => {
+            const next = new URLSearchParams(prev);
+            next.delete('pay');
+            return next;
+        }, { replace: true });
+    }, [setSearchParams]);
+
+    useEffect(() => {
+        if (paymentId === null) {
+            setPaymentModal(prev => prev.booking ? { ...prev, booking: null, quote: null, success: '' } : prev);
+            return;
         }
+        if (!isLoggedIn) return;
+        let selected = true;
+        setPaymentModal({ booking: { id: paymentId }, quote: null, loading: true, actionLoading: false, error: '', success: '' });
+
+        async function loadQuote() {
+            try {
+                if (!/^[a-f0-9]{24}$/i.test(paymentId)) throw new Error('Invalid booking payment link.');
+                const { data } = await getBookingPaymentQuote(paymentId);
+                if (!selected) return;
+                setPaymentModal(prev => ({
+                    ...prev, booking: { id: data.bookingId, itemTitle: data.itemTitle }, quote: data, loading: false
+                }));
+            } catch (err) {
+                if (!selected) return;
+                if (err.status === 401) {
+                    navigate('/login', { replace: true, state: { paymentBookingId: paymentId } });
+                    return;
+                }
+                const message = err.status === 403 || err.status === 404
+                    ? 'This payment link is unavailable for this account.' : err.message || 'Unable to load payment details.';
+                setPaymentModal(prev => ({ ...prev, loading: false, error: message }));
+            }
+        }
+        loadQuote();
+        return () => { selected = false; };
+    }, [isLoggedIn, paymentId, navigate]);
+
+    useEffect(() => {
+        if (!paymentModal.success || paymentModal.booking?.id !== paymentId) return;
+        const timer = setTimeout(closePaymentModal, 1200);
+        return () => clearTimeout(timer);
+    }, [paymentModal.success, paymentModal.booking, paymentId, closePaymentModal]);
+
+    const updatePayment = (id, changes) => {
+        setPaymentModal(prev => prev.booking?.id === id ? { ...prev, ...changes } : prev);
     };
 
     const handlePayFromWallet = async (bookingId) => {
-        setPaymentModal(prev => ({ ...prev, actionLoading: true, error: '', success: '' }));
+        updatePayment(bookingId, { actionLoading: true, error: '', success: '' });
         try {
             const res = await payBookingWithWallet(bookingId);
             if (res?.success) {
-                setPaymentModal(prev => ({ ...prev, actionLoading: false, success: 'Payment successful! Rental confirmed.' }));
+                updatePayment(bookingId, { actionLoading: false, success: 'Payment successful! Rental confirmed.' });
                 setActionMessage('Payment confirmed from wallet! Your rental is locked in.');
-                loadData(viewMode);
-                setTimeout(() => {
-                    setPaymentModal(prev => ({ ...prev, show: false }));
-                }, 1200);
             } else {
-                setPaymentModal(prev => ({ ...prev, actionLoading: false, error: res?.message || 'Payment failed.' }));
+                updatePayment(bookingId, { actionLoading: false, error: res?.message || 'Payment failed.' });
             }
         } catch (err) {
-            setPaymentModal(prev => ({ ...prev, actionLoading: false, error: err.message || 'Error processing wallet payment.' }));
+            updatePayment(bookingId, { actionLoading: false, error: err.message || 'Error processing wallet payment.' });
         }
     };
 
     const handlePayWithRazorpay = async (bookingId, useWallet = false) => {
         if (typeof window.Razorpay === 'undefined') {
-            setPaymentModal(prev => ({ ...prev, error: 'Razorpay gateway is not loaded. Please refresh the page.' }));
+            updatePayment(bookingId, { error: 'Razorpay gateway is not loaded. Please refresh the page.' });
             return;
         }
 
-        setPaymentModal(prev => ({ ...prev, actionLoading: true, error: '', success: '' }));
+        updatePayment(bookingId, { actionLoading: true, error: '', success: '' });
         try {
             const orderRes = await createBookingPaymentOrder(bookingId, { useWallet });
             const orderData = orderRes?.data || orderRes;
 
             if (!orderData?.orderId) {
-                setPaymentModal(prev => ({ ...prev, actionLoading: false, error: orderRes?.message || 'Failed to initialize payment gateway.' }));
+                updatePayment(bookingId, { actionLoading: false, error: orderRes?.message || 'Failed to initialize payment gateway.' });
                 return;
             }
 
@@ -453,17 +805,13 @@ export default function BookingHistory() {
                     try {
                         const verifyRes = await verifyBookingPayment(bookingId, response);
                         if (verifyRes?.success) {
-                            setPaymentModal(prev => ({ ...prev, actionLoading: false, success: 'Payment verified and rental confirmed!' }));
+                            updatePayment(bookingId, { actionLoading: false, success: 'Payment verified and rental confirmed!' });
                             setActionMessage('Payment successful via Razorpay! Your rental is confirmed.');
-                            loadData(viewMode);
-                            setTimeout(() => {
-                                setPaymentModal(prev => ({ ...prev, show: false }));
-                            }, 1200);
                         } else {
-                            setPaymentModal(prev => ({ ...prev, actionLoading: false, error: verifyRes?.message || 'Verification failed.' }));
+                            updatePayment(bookingId, { actionLoading: false, error: verifyRes?.message || 'Verification failed.' });
                         }
                     } catch (vErr) {
-                        setPaymentModal(prev => ({ ...prev, actionLoading: false, error: vErr.message || 'Verification failed.' }));
+                        updatePayment(bookingId, { actionLoading: false, error: vErr.message || 'Verification failed.' });
                     }
                 },
                 prefill: {
@@ -473,24 +821,25 @@ export default function BookingHistory() {
                 theme: { color: '#f97316' },
                 modal: {
                     ondismiss: function () {
-                        setPaymentModal(prev => ({ ...prev, actionLoading: false }));
+                        updatePayment(bookingId, { actionLoading: false });
                     }
                 }
             };
 
             const rzp = new window.Razorpay(options);
             rzp.on('payment.failed', function (resp) {
-                setPaymentModal(prev => ({ ...prev, actionLoading: false, error: resp.error?.description || 'Payment failed.' }));
+                updatePayment(bookingId, { actionLoading: false, error: resp.error?.description || 'Payment failed.' });
             });
             rzp.open();
         } catch (err) {
-            setPaymentModal(prev => ({ ...prev, actionLoading: false, error: err.message || 'Payment initiation failed.' }));
+            updatePayment(bookingId, { actionLoading: false, error: err.message || 'Payment initiation failed.' });
         }
     };
 
     // ── Return Item ───────────────────────────────────────────────────────────
 
-    const submitReturn = async (e) => {
+    const isPickup = returnModal.kind === 'pickup';
+    const submitCondition = async (e) => {
         e.preventDefault();
         if (!returnModal.bookingId) return;
 
@@ -498,17 +847,17 @@ export default function BookingHistory() {
 
         try {
             const formData = new FormData();
-            if (returnModal.note) formData.append('returnNote', returnModal.note);
-            if (returnModal.file) formData.append('returnPhoto', returnModal.file);
+            if (returnModal.note) formData.append(isPickup ? 'pickupNote' : 'returnNote', returnModal.note);
+            if (returnModal.file) formData.append(isPickup ? 'pickupPhoto' : 'returnPhoto', returnModal.file);
 
-            const { data } = await apiRequest(`/api/bookings/${returnModal.bookingId}/return`, {
+            const { data } = await apiRequest(`/api/bookings/${returnModal.bookingId}/${isPickup ? 'pickup-condition' : 'return'}`, {
                 method: 'PATCH',
                 body: formData
             });
 
             if (data?.success) {
                 setReturnModal({ show: false, bookingId: null, file: null, note: '', loading: false, error: '' });
-                window.location.reload();
+                await loadData(viewMode);
             } else {
                 setReturnModal(prev => ({ ...prev, error: data?.message || 'Failed to return item.' }));
             }
@@ -521,143 +870,32 @@ export default function BookingHistory() {
 
     // ── PDF Invoice ───────────────────────────────────────────────────────────
 
+    const downloadHistory = async () => {
+        setExportingHistory(true);
+        setHistoryNotice('');
+        try {
+            // This endpoint returns every booking for the signed-in renter, including closed requests.
+            const { data } = await apiRequest('/api/bookings/my');
+            if (!Array.isArray(data?.data)) throw new Error('Could not read your booking history.');
+            if (!saveBookingHistory(data.data.map(mapBookingToUI))) {
+                setHistoryNotice('No past bookings to download yet.');
+            }
+        } catch (err) {
+            setHistoryNotice(err.message || 'Could not download your booking history. Please try again.');
+        } finally {
+            setExportingHistory(false);
+        }
+    };
+
     const downloadInvoice = () => {
         if (!receiptModal.booking) return;
         const booking = receiptModal.booking;
         setPdfGenerating(true);
 
         try {
-            const now = new Date();
-            const generatedOn = now.toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })
-                              + ', ' + now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
-
-            const toRs = (val) => String(val).replace(/₹/g, 'Rs. ').trim();
-
-            const jsPDFLib = (window.jspdf && window.jspdf.jsPDF) || window.jsPDF || window.jspdf;
-            if (!jsPDFLib) throw new Error('jsPDF not loaded');
-
-            const doc = new jsPDFLib({ unit: 'mm', format: 'a4', orientation: 'portrait' });
-            const W = 210; const lm = 18; const rm = W - 18;
-            let y = 18;
-
-            // Header bar
-            doc.setFillColor(26, 26, 46);
-            doc.rect(0, 0, W, 28, 'F');
-
-            doc.setFont('helvetica', 'bold');
-            doc.setFontSize(18);
-            doc.setTextColor(255, 255, 255);
-            doc.text('Rent', lm, 17);
-
-            doc.setTextColor(58, 91, 217);
-            const rentW = doc.getTextWidth('Rent');
-            doc.text('Flow', lm + rentW, 17);
-
-            doc.setFont('helvetica', 'normal');
-            doc.setFontSize(7.5);
-            doc.setTextColor(160, 170, 190);
-            doc.text('Smart Dynamic Rental Platform', lm, 23);
-
-            doc.setFont('helvetica', 'bold');
-            doc.setFontSize(13);
-            doc.setTextColor(255, 255, 255);
-            doc.text('Rental Receipt', rm, 15, { align: 'right' });
-
-            doc.setFont('helvetica', 'normal');
-            doc.setFontSize(7.5);
-            doc.setTextColor(160, 170, 190);
-            doc.text('Generated: ' + generatedOn, rm, 22, { align: 'right' });
-
-            y = 40;
-
-            // Item card
-            doc.setFillColor(248, 250, 255);
-            doc.roundedRect(lm, y, rm - lm, 28, 3, 3, 'F');
-            doc.setFillColor(58, 91, 217);
-            doc.rect(lm, y, 3, 28, 'F');
-
-            doc.setFont('helvetica', 'bold');
-            doc.setFontSize(12);
-            doc.setTextColor(17, 24, 39);
-            doc.text(booking.itemTitle, lm + 8, y + 9);
-
-            doc.setFont('helvetica', 'normal');
-            doc.setFontSize(9);
-            doc.setTextColor(75, 85, 99);
-            doc.text(`Lender: ${booking.lenderName}`, lm + 8, y + 16);
-            doc.text(`${formatDate(booking.startDate)} to ${formatDate(booking.endDate)}`, lm + 8, y + 22);
-
-            y += 36;
-
-            // Section title
-            doc.setFont('helvetica', 'bold');
-            doc.setFontSize(8);
-            doc.setTextColor(107, 114, 128);
-            doc.text('PRICE BREAKDOWN', lm, y);
-            y += 5;
-            doc.setDrawColor(229, 231, 235);
-            doc.setLineWidth(0.3);
-            doc.line(lm, y, rm, y);
-            y += 6;
-
-            const row = (label, value, bold, valueColor) => {
-                doc.setFont('helvetica', bold ? 'bold' : 'normal');
-                doc.setFontSize(10);
-                doc.setTextColor(55, 65, 81);
-                doc.text(label, lm, y);
-                if (valueColor) doc.setTextColor(...valueColor);
-                else doc.setTextColor(17, 24, 39);
-                doc.setFont('helvetica', bold ? 'bold' : 'normal');
-                doc.text(value, rm, y, { align: 'right' });
-                y += 7;
-                if (!bold) {
-                    doc.setDrawColor(243, 244, 246);
-                    doc.setLineWidth(0.2);
-                    doc.line(lm, y - 1, rm, y - 1);
-                }
-            };
-
-            row(`Base Rate (${toRs(`₹${booking.rate.toLocaleString('en-IN')}`)}/day) x ${booking.duration} days`,
-                toRs(`₹${booking.subtotal.toLocaleString('en-IN')}`));
-            row('Security Deposit (Refundable)', toRs(`₹${booking.deposit.toLocaleString('en-IN')}`));
-            const feeVal = (booking.platformFee && booking.platformFee > 0)
-                ? booking.platformFee
-                : Math.round((booking.subtotal || 0) * 0.02);
-            row('Platform Service Fee (2%)', toRs(`₹${feeVal.toLocaleString('en-IN')}`), false, [55, 65, 81]);
-
-            doc.setDrawColor(209, 213, 219);
-            doc.setLineWidth(0.5);
-            doc.line(lm, y, rm, y);
-            y += 6;
-
-            doc.setFont('helvetica', 'bold');
-            doc.setFontSize(12);
-            doc.setTextColor(17, 24, 39);
-            doc.text('Grand Total', lm, y);
-            doc.setTextColor(58, 91, 217);
-            const expectedTotal = (booking.subtotal || 0) + feeVal + (booking.deposit || 0);
-            const finalPdfTotal = (booking.grandTotal && booking.grandTotal >= expectedTotal)
-                ? booking.grandTotal
-                : expectedTotal;
-            doc.text(toRs(`₹${finalPdfTotal.toLocaleString('en-IN')}`), rm, y, { align: 'right' });
-            y += 16;
-
-            doc.setDrawColor(229, 231, 235);
-            doc.setLineWidth(0.3);
-            doc.line(lm, y, rm, y);
-            y += 7;
-
-            doc.setFont('helvetica', 'normal');
-            doc.setFontSize(8);
-            doc.setTextColor(156, 163, 175);
-            doc.text('Thank you for renting with RentFlow — Smart Dynamic Rental Platform', W / 2, y, { align: 'center' });
-            y += 5;
-            doc.setFontSize(7);
-            doc.setTextColor(200, 205, 215);
-            doc.text('Payments secured by Razorpay  •  © 2026 RentFlow. All rights reserved.', W / 2, y, { align: 'center' });
-
-            const fileNameSlug = booking.itemTitle.replace(/[^a-z0-9]/gi, '_').toLowerCase();
-            doc.save(`rentflow_receipt_${fileNameSlug}.pdf`);
+            const doc = createRentalPdf('portrait');
+            const filename = renderReceipt(doc, booking);
+            doc.save(filename);
 
         } catch (err) {
             console.error('PDF generation error:', err);
@@ -687,7 +925,10 @@ export default function BookingHistory() {
     const savedImage = currentUser ? (localStorage.getItem('profileImage') || '../assets/profile.png') : '../assets/profile.png';
     const premiumText = (currentUser && currentUser.isPro) ? 'Pro Member' : 'Premium';
 
-    const FILTERS = ['All', 'Pending', 'Approved', 'Active', 'Returned', 'Completed', 'Other'];
+    const quoteExpired = paymentModal.quote && Date.now() >= new Date(paymentModal.quote.paymentDueAt).getTime();
+    const paymentDisabled = paymentModal.actionLoading || Boolean(paymentModal.success) || quoteExpired;
+
+    const tabs = historyTabs[viewMode];
 
     // ── Render ────────────────────────────────────────────────────────────────
 
@@ -707,10 +948,17 @@ export default function BookingHistory() {
                 <main className="main-content">
                     <div className="page-header">
                         <div>
-                            <h1 className="page-title">My Rentals</h1>
+                            <h1 className="page-title">{viewMode === 'borrowing' ? 'My Rentals' : 'My Lending'}</h1>
                             <p className="page-subtitle">Track and manage your rental requests and listed items.</p>
                         </div>
+                        {isLoggedIn && viewMode === 'borrowing' && (
+                            <button type="button" className="btn-primary" onClick={downloadHistory} disabled={exportingHistory}>
+                                {exportingHistory ? 'Preparing PDF…' : 'Download booking history'}
+                            </button>
+                        )}
                     </div>
+
+                    {viewMode === 'borrowing' && historyNotice && <p role="status">{historyNotice}</p>}
 
                     {/* Mode Toggle: Borrowing vs Lending */}
                     <div style={{ display: 'flex', gap: 12, marginBottom: 24 }}>
@@ -753,30 +1001,34 @@ export default function BookingHistory() {
                                     <div className="stat-value" style={{ color: '#60a5fa' }}>{stats.completed}</div>
                                 </div>
                                 <div className="stat-card">
-                                    <div className="stat-title">Returned</div>
+                                    <div className="stat-title">Awaiting Inspection</div>
                                     <div className="stat-value" style={{ color: '#a855f7' }}>{stats.returned}</div>
                                 </div>
                                 <div className="stat-card">
-                                    <div className="stat-title">Total Spent</div>
-                                    <div className="stat-value">₹{stats.spent.toLocaleString('en-IN')}</div>
+                                    <div className="stat-title">Finalized rental costs</div>
+                                    <div className="stat-value">{formatCost(stats.spent)}</div>
                                 </div>
                             </>
                         ) : (
                             <>
                                 <div className="stat-card">
-                                    <div className="stat-title">Pending Requests</div>
+                                    <div className="stat-title">Pending Requests &amp; Payments</div>
                                     <div className="stat-value" style={{ color: '#f59e0b' }}>{stats.pending}</div>
                                 </div>
                                 <div className="stat-card">
-                                    <div className="stat-title">Active Rentals</div>
+                                    <div className="stat-title">On Loan</div>
                                     <div className="stat-value" style={{ color: '#10b981' }}>{stats.active}</div>
                                 </div>
                                 <div className="stat-card">
-                                    <div className="stat-title">Completed</div>
+                                    <div className="stat-title">Closed Loans</div>
                                     <div className="stat-value" style={{ color: '#60a5fa' }}>{stats.completed}</div>
                                 </div>
                                 <div className="stat-card">
-                                    <div className="stat-title">Total Listed Bookings</div>
+                                    <div className="stat-title">Returns to Inspect</div>
+                                    <div className="stat-value">{stats.returned}</div>
+                                </div>
+                                <div className="stat-card">
+                                    <div className="stat-title">Total Lending Requests</div>
                                     <div className="stat-value">{stats.total}</div>
                                 </div>
                             </>
@@ -785,13 +1037,13 @@ export default function BookingHistory() {
 
                     {/* Filter Tabs */}
                     <div className="filter-tabs">
-                        {FILTERS.map(f => (
+                        {Object.entries(tabs).map(([f, label]) => (
                             <button
                                 key={f}
                                 className={`filter-tab${currentFilter === f ? ' active' : ''}`}
                                 onClick={() => setCurrentFilter(f)}
                             >
-                                {f === 'All' ? 'All Rentals' : f}
+                                {label}
                             </button>
                         ))}
                     </div>
@@ -872,7 +1124,7 @@ export default function BookingHistory() {
                                                         <>Renter: <span>{item.renterName}</span></>
                                                     )}
                                                 </div>
-                                                <div className="order-meta">Dates: <span>{dateStr} ({item.duration} days)</span></div>
+                                                <div className="order-meta">Dates: <span>{dateStr} ({item.duration} {item.duration === 1 ? 'day' : 'days'})</span></div>
                                                 {item.status === 'Approved' && item.paymentStatus === 'AWAITING_PAYMENT' && (
                                                     <div className="order-meta" style={{ color: '#f59e0b', fontWeight: 600 }}>
                                                         ⏳ Payment due: {countdowns['due_' + item.id] || 'Calculating...'}
@@ -893,13 +1145,6 @@ export default function BookingHistory() {
                                                         📦 Item Returned · Awaiting lender inspection & deposit release
                                                     </div>
                                                 )}
-                                                {item.status === 'Completed' && (
-                                                    <div className="order-meta" style={{ color: '#10b981', fontWeight: 600 }}>
-                                                        {viewMode === 'borrowing'
-                                                            ? `✅ Rental Ended · Security deposit (₹${(item.deposit || 0).toLocaleString('en-IN')}) refunded to wallet`
-                                                            : `✅ Rental Completed · Earnings credited to wallet`}
-                                                    </div>
-                                                )}
                                                 {item.status === 'Overdue' && (
                                                     <div className="order-meta" style={{ color: '#ef4444', fontWeight: 600 }}>
                                                         ⚠️ Rental is Overdue
@@ -913,8 +1158,11 @@ export default function BookingHistory() {
                                                 <div className={`order-status-badge ${statusClass}`}>
                                                     {item.status === 'Approved'
                                                         ? (item.paymentStatus === 'PAID' ? 'Approved (Paid)' : 'Approved (Payment Due)')
-                                                        : item.status}
+                                                        : item.status === 'Returned' ? tabs.Returned : item.status}
                                                 </div>
+                                                {['Active', 'Overdue', 'Returned', 'Completed', 'Disputed'].includes(item.status) &&
+                                                    <ConditionComparison bookingId={item.id} />}
+                                                <RentalExtension item={item} borrowing={viewMode === 'borrowing'} refresh={() => loadData(viewMode)} />
                                                 {actionError[item.id] && (
                                                     <div style={{ color: '#ef4444', fontSize: '0.8rem', marginTop: 4 }}>
                                                         {actionError[item.id]}
@@ -924,11 +1172,35 @@ export default function BookingHistory() {
                                         </div>
 
                                         <div className="order-actions" style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end' }}>
-                                            <div className="order-price">₹{item.grandTotal.toLocaleString('en-IN')}</div>
+                                            <div className="order-price">
+                                                {item.costs.finalCostPaise == null
+                                                    ? `Amount paid · ${formatCost(item.costs.amountPaidPaise)}`
+                                                    : `Final rental cost · ${formatCost(item.costs.finalCostPaise)}`}
+                                            </div>
+                                            {item.costs.state === 'Awaiting payment' && (
+                                                <div className="order-meta">Quoted total · {formatCost(item.quotePaise)}</div>
+                                            )}
+                                            {item.costs.finalCostPaise == null && <div className="order-meta">{item.costs.state}</div>}
                                             
+                                            {!['Cancelled', 'Rejected'].includes(item.status) && (
+                                                <button
+                                                    type="button"
+                                                    className="btn-receipt"
+                                                    disabled={openingChatId !== null || actionLoading[item.id]}
+                                                    onClick={() => openBookingChat(item.id)}
+                                                >
+                                                    {openingChatId === item.id ? 'Opening chat…' : viewMode === 'borrowing' ? 'Message lender' : 'Message renter'}
+                                                </button>
+                                            )}
+
                                             {/* Actions for Borrower */}
                                             {viewMode === 'borrowing' && (
                                                 <>
+                                                    {item.status === 'Active' && !item.pickupConditionAt && new Date(item.endDate) > Date.now() && (
+                                                        <button type="button" className="btn-receipt" onClick={() => setReturnModal({
+                                                            show: true, kind: 'pickup', bookingId: item.id, file: null, note: '', loading: false, error: ''
+                                                        })}>Record pickup condition</button>
+                                                    )}
                                                     {item.status === 'Approved' && item.paymentStatus === 'AWAITING_PAYMENT' && (
                                                         <button
                                                             className="btn-primary"
@@ -945,12 +1217,16 @@ export default function BookingHistory() {
                                                                 alignItems: 'center',
                                                                 gap: 6
                                                             }}
-                                                            onClick={() => handleOpenPaymentModal(item)}
+                                                            onClick={() => setSearchParams(prev => {
+                                                                const next = new URLSearchParams(prev);
+                                                                next.set('pay', item.id);
+                                                                return next;
+                                                            })}
                                                         >
-                                                            💳 Pay Now · ₹{item.grandTotal.toLocaleString('en-IN')}
+                                                            💳 Pay Now · {formatCost(item.quotePaise)}
                                                         </button>
                                                     )}
-                                                    {['Pending', 'Approved'].includes(item.status) && (
+                                                    {['Pending', 'Approved'].includes(item.status) && item.paymentStatus !== 'PAID' && (
                                                         <button
                                                             className="btn-danger"
                                                             style={{ padding: '6px 12px', fontSize: 13, backgroundColor: '#ef4444', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer' }}
@@ -1015,12 +1291,14 @@ export default function BookingHistory() {
                                                 </>
                                             )}
 
-                                            <button
-                                                className="btn-receipt"
-                                                onClick={() => setReceiptModal({ show: true, booking: item })}
-                                            >
-                                                View Receipt
-                                            </button>
+                                            {viewMode === 'borrowing' && item.status === 'Completed' &&
+                                                (item.fundsState === 'SETTLED' || item.costs.finalCostPaise != null) ? (
+                                                <Link className="btn-receipt" to={`/booking-history?receipt=${item.id}`}>Download receipt</Link>
+                                            ) : (
+                                                <button className="btn-receipt" onClick={() => setReceiptModal({ show: true, booking: item })}>
+                                                    View Receipt
+                                                </button>
+                                            )}
                                         </div>
                                     </div>
                                 );
@@ -1067,15 +1345,16 @@ export default function BookingHistory() {
             <div
                 className={`modal-backdrop${receiptModal.show ? ' show' : ''}`}
                 id="receipt-modal"
-                onClick={e => { if (e.target.id === 'receipt-modal') setReceiptModal(m => ({ ...m, show: false })); }}
+                onClick={e => { if (e.target.id === 'receipt-modal') closeReceipt(); }}
             >
                 <div className="modal-card">
-                    <button className="modal-close" onClick={() => setReceiptModal(m => ({ ...m, show: false }))}>
+                    <button className="modal-close" onClick={closeReceipt}>
                         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                             <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
                         </svg>
                     </button>
 
+                    {receiptModal.message && <p role="status">{receiptModal.message}</p>}
                     {receiptModal.booking && (
                         <div id="receipt-content">
                             <h3 className="modal-title">Rental Receipt</h3>
@@ -1093,51 +1372,27 @@ export default function BookingHistory() {
                             </div>
 
                             <div className="receipt-breakdown">
-                                <div className="receipt-row">
-                                    <span>
-                                        Base Rate (<span id="receipt-rate">₹{receiptModal.booking.rate.toLocaleString('en-IN')}</span>/day)
-                                        {' '}× <span id="receipt-duration">{receiptModal.booking.duration}</span> days
-                                    </span>
-                                    <span id="receipt-subtotal">₹{receiptModal.booking.subtotal.toLocaleString('en-IN')}</span>
-                                </div>
-                                <div className="receipt-row">
-                                    <span>Security Deposit (Refundable)</span>
-                                    <span id="receipt-deposit">₹{receiptModal.booking.deposit.toLocaleString('en-IN')}</span>
-                                </div>
-                                <div className="receipt-row">
-                                    <span>Platform Service Fee (2%)</span>
-                                    <span id="receipt-platform-fee">₹{(() => {
-                                        const fee = (receiptModal.booking.platformFee && receiptModal.booking.platformFee > 0)
-                                            ? receiptModal.booking.platformFee
-                                            : Math.round((receiptModal.booking.subtotal || 0) * 0.02);
-                                        return fee.toLocaleString('en-IN');
-                                    })()}</span>
-                                </div>
-                                <div className="receipt-row total-row">
-                                    <span>Grand Total</span>
-                                    <span id="receipt-total">₹{(() => {
-                                        const fee = (receiptModal.booking.platformFee && receiptModal.booking.platformFee > 0)
-                                            ? receiptModal.booking.platformFee
-                                            : Math.round((receiptModal.booking.subtotal || 0) * 0.02);
-                                        const expected = (receiptModal.booking.subtotal || 0) + fee + (receiptModal.booking.deposit || 0);
-                                        const total = (receiptModal.booking.grandTotal && receiptModal.booking.grandTotal >= expected)
-                                            ? receiptModal.booking.grandTotal
-                                            : expected;
-                                        return total.toLocaleString('en-IN');
-                                    })()}</span>
-                                </div>
+                                {costRows(receiptModal.booking.costs)
+                                    .filter(([label, value]) => label !== 'Final rental cost' || value !== 'Awaiting settlement')
+                                    .map(([label, value]) => (
+                                    <div key={label} className={label === 'Final rental cost' ? 'receipt-row total-row' : 'receipt-row'}>
+                                        <span>{label}</span>
+                                        <span>{value}</span>
+                                    </div>
+                                ))}
+                                <PendingSettlementNote costs={receiptModal.booking.costs} />
                             </div>
                         </div>
                     )}
 
-                    <button
+                    {receiptModal.booking && <button
                         className="btn-primary-full"
                         id="btn-download-receipt"
                         onClick={downloadInvoice}
                         disabled={pdfGenerating}
                     >
-                        {pdfGenerating ? 'Generating PDF...' : 'Download Invoice'}
-                    </button>
+                        {pdfGenerating ? 'Generating PDF...' : 'Download receipt PDF'}
+                    </button>}
                 </div>
             </div>
 
@@ -1154,26 +1409,28 @@ export default function BookingHistory() {
                         </svg>
                     </button>
 
-                    <h3 className="modal-title">Return Item</h3>
+                    <h3 className="modal-title">{isPickup ? 'Record pickup condition' : 'Return Item'}</h3>
                     {returnModal.error && (
                         <div style={{ color: '#ef4444', marginBottom: 15, fontSize: '0.9rem' }}>{returnModal.error}</div>
                     )}
-                    <form onSubmit={submitReturn}>
+                    <form key={String(returnModal.show) + returnModal.bookingId + returnModal.kind} onSubmit={submitCondition}>
                         <div style={{ marginBottom: 15 }}>
-                            <label style={{ display: 'block', marginBottom: 5, color: '#b0b8c6', fontSize: '0.9rem' }}>Return Photo (Required)</label>
+                            <label style={{ display: 'block', marginBottom: 5, color: '#b0b8c6', fontSize: '0.9rem' }}>{isPickup ? 'Pickup photo (required)' : 'Return photo (required)'}</label>
                             <input
                                 type="file"
-                                accept="image/*"
+                                accept="image/jpeg,image/png,image/webp"
                                 required
                                 onChange={e => setReturnModal(prev => ({ ...prev, file: e.target.files[0] }))}
                                 style={{ width: '100%', padding: '10px', background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 8, color: '#fff' }}
                             />
                         </div>
                         <div style={{ marginBottom: 20 }}>
-                            <label style={{ display: 'block', marginBottom: 5, color: '#b0b8c6', fontSize: '0.9rem' }}>Return Note (Optional)</label>
+                            <label style={{ display: 'block', marginBottom: 5, color: '#b0b8c6', fontSize: '0.9rem' }}>{isPickup ? 'Pickup condition note (required)' : 'Return note (optional)'}</label>
                             <textarea
                                 rows="3"
-                                placeholder="Condition of the item upon return..."
+                                placeholder={isPickup ? 'Describe the condition at pickup' : 'Describe the condition at return'}
+                                required={isPickup}
+                                maxLength={500}
                                 value={returnModal.note}
                                 onChange={e => setReturnModal(prev => ({ ...prev, note: e.target.value }))}
                                 style={{ width: '100%', padding: '10px', background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 8, color: '#fff' }}
@@ -1184,7 +1441,7 @@ export default function BookingHistory() {
                             className="btn-primary-full"
                             disabled={returnModal.loading}
                         >
-                            {returnModal.loading ? 'Submitting...' : 'Confirm Return'}
+                            {returnModal.loading ? 'Saving…' : isPickup ? 'Save pickup record' : 'Confirm Return'}
                         </button>
                     </form>
                 </div>
@@ -1193,14 +1450,14 @@ export default function BookingHistory() {
 
             {/* ── Payment Modal (Pay After Approval) ── */}
             <div
-                className={`modal-backdrop${paymentModal.show ? ' show' : ''}`}
+                className={`modal-backdrop${paymentId !== null && paymentModal.booking?.id === paymentId ? ' show' : ''}`}
                 id="payment-modal"
-                onClick={e => { if (e.target.id === 'payment-modal' && !paymentModal.actionLoading) setPaymentModal(m => ({ ...m, show: false })); }}
+                onClick={e => { if (e.target.id === 'payment-modal' && !paymentModal.actionLoading) closePaymentModal(); }}
             >
                 <div className="modal-card" style={{ maxWidth: 520 }}>
                     <button
                         className="modal-close"
-                        onClick={() => setPaymentModal(m => ({ ...m, show: false }))}
+                        onClick={closePaymentModal}
                         disabled={paymentModal.actionLoading}
                     >
                         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -1209,7 +1466,7 @@ export default function BookingHistory() {
                     </button>
 
                     <h3 className="modal-title">Pay for Rental</h3>
-                    {paymentModal.booking && (
+                    {paymentModal.quote && (
                         <p style={{ color: '#94a3b8', fontSize: '0.9rem', marginBottom: 16 }}>
                             Lender approved your request for <strong style={{ color: '#fff' }}>{paymentModal.booking.itemTitle}</strong>. Complete payment to confirm and lock in your rental.
                         </p>
@@ -1276,9 +1533,9 @@ export default function BookingHistory() {
                             </div>
 
                             {/* Payment Deadline Countdown */}
-                            {paymentModal.booking?.id && countdowns['due_' + paymentModal.booking.id] && (
+                            {paymentModal.quote.paymentDueAt && (
                                 <div style={{ fontSize: '0.85rem', color: '#f59e0b', textAlign: 'center', fontWeight: 500 }}>
-                                    ⏳ Payment deadline: {countdowns['due_' + paymentModal.booking.id]}
+                                    {quoteExpired ? 'Payment window expired' : 'Pay by'} · {formatDate(paymentModal.quote.paymentDueAt)}
                                 </div>
                             )}
 
@@ -1294,7 +1551,7 @@ export default function BookingHistory() {
                                         cursor: paymentModal.quote.canPayWithWallet ? 'pointer' : 'not-allowed',
                                         opacity: paymentModal.quote.canPayWithWallet ? 1 : 0.65
                                     }}
-                                    disabled={!paymentModal.quote.canPayWithWallet || paymentModal.actionLoading}
+                                    disabled={!paymentModal.quote.canPayWithWallet || paymentDisabled}
                                     onClick={() => handlePayFromWallet(paymentModal.booking.id)}
                                 >
                                     {paymentModal.actionLoading ? 'Processing...' : `Pay Full from Wallet (₹${(paymentModal.quote.totalAmountPaise / 100).toLocaleString('en-IN')})`}
@@ -1306,7 +1563,7 @@ export default function BookingHistory() {
                                         type="button"
                                         className="btn-primary-full"
                                         style={{ backgroundColor: '#6366f1', borderColor: '#6366f1' }}
-                                        disabled={paymentModal.actionLoading}
+                                        disabled={paymentDisabled}
                                         onClick={() => handlePayWithRazorpay(paymentModal.booking.id, true)}
                                     >
                                         {paymentModal.actionLoading ? 'Connecting...' : `Split: Use Wallet (₹${(paymentModal.quote.walletBalancePaise / 100).toLocaleString('en-IN')}) + Pay Remainder (₹${(paymentModal.quote.shortfallPaise / 100).toLocaleString('en-IN')})`}
@@ -1318,7 +1575,7 @@ export default function BookingHistory() {
                                     type="button"
                                     className="btn-primary-full"
                                     style={{ backgroundColor: '#f97316', borderColor: '#f97316' }}
-                                    disabled={paymentModal.actionLoading}
+                                    disabled={paymentDisabled}
                                     onClick={() => handlePayWithRazorpay(paymentModal.booking.id, false)}
                                 >
                                     {paymentModal.actionLoading ? 'Connecting Gateway...' : `Pay Full via Razorpay (₹${(paymentModal.quote.totalAmountPaise / 100).toLocaleString('en-IN')})`}

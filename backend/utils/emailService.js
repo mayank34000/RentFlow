@@ -9,7 +9,7 @@ const transporter = {
         const from = (process.env.MAIL_FROM || '').trim();
 
         if (!apiKey || !from) {
-            throw new Error('Email configuration missing: RESEND_API_KEY and MAIL_FROM are required.');
+            throw Object.assign(new Error('Email configuration missing: RESEND_API_KEY and MAIL_FROM are required.'), { definitelyNotSent: true });
         }
 
         let response;
@@ -19,6 +19,7 @@ const transporter = {
                 headers: {
                     Authorization: `Bearer ${apiKey}`,
                     'Content-Type': 'application/json',
+                    ...(message.idempotencyKey && { 'Idempotency-Key': message.idempotencyKey }),
                 },
                 body: JSON.stringify({
                     from,
@@ -26,6 +27,7 @@ const transporter = {
                     subject: message.subject,
                     text: message.text,
                     html: message.html,
+                    attachments: message.attachments,
                 }),
                 signal: AbortSignal.timeout(10000),
             });
@@ -569,7 +571,59 @@ This is an automated message. Please do not reply to this email.
     });
 };
 
+function bookingLink(param, id) {
+    const configured = process.env.FRONTEND_URL || process.env.CORS_ORIGIN?.split(',')[0]
+        || (process.env.NODE_ENV !== 'production' ? 'http://localhost:5173' : '');
+    const origin = new URL(configured.trim());
+    if (!['http:', 'https:'].includes(origin.protocol)) throw new Error('Invalid frontend URL.');
+    const link = new URL('/booking-history', origin.origin);
+    link.searchParams.set(param, id);
+    return link;
+}
+
+async function sendBookingApprovalEmail(booking) {
+    const link = bookingLink('pay', booking.id);
+
+    const dates = new Intl.DateTimeFormat('en-IN', {
+        timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'medium'
+    });
+    const title = booking.listing?.title || 'Rental item';
+    const amount = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' })
+        .format((booking.rentalPaise + booking.depositPaise) / 100);
+    const summary = [
+        `Your lender approved your booking for ${title}.`,
+        `Rental: ${dates.format(booking.startDate)} to ${dates.format(booking.endDate)} (IST).`,
+        `Amount due: ${amount}, including the refundable deposit.`,
+        `Pay by ${dates.format(booking.paymentDueAt)} (IST).`
+    ];
+    // Escape item titles before inserting them in the HTML version.
+    const paragraphs = summary.map(line => '<p>' + line.replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</p>').join('');
+    return transporter.sendMail({
+        to: booking.renter.email,
+        subject: 'Your RentFlow booking is approved',
+        text: [...summary, `Review and pay: ${link.href}`].join('\n\n'),
+        html: paragraphs + `<p><a href="${link.href}">Review and pay</a></p>`,
+        idempotencyKey: `booking-approval/${booking.id}`
+    });
+}
+
 module.exports = {
+    sendBookingApprovalEmail,
+    bookingLink,
+    sendReceiptEmail: async message => {
+        if (message.transport !== 'smtp') return transporter.sendMail(message);
+        const { sendMail } = require('./sendMail');
+        const result = await sendMail({
+            ...message, from: process.env.SMTP_USER,
+            attachments: message.attachments.map(file => ({ filename: file.filename,
+                content: Buffer.from(file.content, 'base64'), contentType: 'application/pdf' }))
+        });
+        if (!result.sent) throw Object.assign(new Error('SMTP receipt delivery was not confirmed.'), {
+            definitelyNotSent: result.reason === 'not_configured' || result.definitelyNotSent
+        });
+        return result;
+    },
     sendOtpEmail,
     sendForgotPasswordOtpEmail,
 };

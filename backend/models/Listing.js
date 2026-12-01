@@ -4,6 +4,8 @@ const mongoose = require('mongoose');
 
 const listingSchema = new mongoose.Schema(
     {
+        // Coordinates availability checks between a new booking and a paid extension.
+        calendarRevision: { type: Number, default: 0, select: false },
         title: {
             type: String,
             required: [true, 'Title is required'],
