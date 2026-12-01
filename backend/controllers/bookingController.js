@@ -1277,6 +1277,71 @@ exports.payBooking = async (req, res) => {
     });
 };
 
+exports.recordPickupCondition = async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid booking ID.' });
+    const note = req.body?.pickupNote;
+    if (!req.file || typeof note !== 'string' || !note.trim() || note.trim().length > 500) {
+        return res.status(400).json({ message: 'Add a pickup photo and a condition note of up to 500 characters.' });
+    }
+    const bytes = req.file.buffer;
+    const signatures = {
+        'image/jpeg': bytes.subarray(0, 3).toString('hex') === 'ffd8ff',
+        'image/png': bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a',
+        'image/webp': bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP'
+    };
+    if (!signatures[req.file.mimetype]) return res.status(400).json({ message: 'The file does not match its image format.' });
+    try {
+        const now = new Date();
+        const record = await Booking.findOneAndUpdate({
+            _id: req.params.id, renter: req.user._id, status: 'Active', endDate: { $gt: now }, pickupConditionAt: null
+        }, { $set: {
+            pickupConditionAt: now, pickupConditionNote: note.trim(), pickupPhoto: bytes, pickupPhotoType: req.file.mimetype
+        } }, { new: true }).select('pickupConditionAt');
+        if (!record) return res.status(409).json({ message: 'Pickup condition cannot be recorded for this booking.' });
+        return res.json({ success: true, data: record });
+    } catch {
+        return res.status(500).json({ message: 'Could not save the pickup condition.' });
+    }
+};
+
+// Earlier local return uploads store a Multer temp path. Only read this uploader's files.
+async function returnConditionPhoto(photo) {
+    if (!photo) return null;
+    if (photo.startsWith('https://')) return photo;
+    const name = path.basename(photo);
+    if (!/^return-\d+-[0-9a-f]{16}\.(jpg|png|webp)$/.test(name) ||
+        path.resolve(photo) !== path.resolve(require('os').tmpdir(), name)) return null;
+    try {
+        const bytes = await fs.promises.readFile(photo);
+        const ext = path.extname(name).slice(1);
+        return `data:image/${ext === 'jpg' ? 'jpeg' : ext};base64,${bytes.toString('base64')}`;
+    } catch (err) {
+        if (err.code === 'ENOENT') return null;
+        throw err;
+    }
+}
+
+exports.getCondition = async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid booking ID.' });
+    try {
+        const booking = await Booking.findOne({
+            _id: req.params.id, $or: [{ renter: req.user._id }, { lender: req.user._id }]
+        }).select('pickupConditionAt pickupConditionNote pickupPhotoType +pickupPhoto returnedAt returnNote returnPhoto');
+        if (!booking) return res.status(404).json({ message: 'Condition records unavailable for this account.' });
+        const pickup = booking.pickupConditionAt ? {
+            at: booking.pickupConditionAt, note: booking.pickupConditionNote,
+            photo: booking.pickupPhoto && `data:${booking.pickupPhotoType};base64,${booking.pickupPhoto.toString('base64')}`
+        } : null;
+        const returned = booking.returnedAt || booking.returnNote || booking.returnPhoto ? {
+            at: booking.returnedAt, note: booking.returnNote, photo: await returnConditionPhoto(booking.returnPhoto)
+        } : null;
+        return res.json({ success: true, data: { pickup, returned } });
+    } catch {
+        return res.status(500).json({ message: 'Could not load condition records.' });
+    }
+};
+
 /**
  * PATCH /api/bookings/:id/return
  * Return a booking. Allowed from Active or Overdue. Only booker can mark returned.

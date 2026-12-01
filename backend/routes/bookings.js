@@ -4,7 +4,7 @@ const express = require('express');
 const router = express.Router();
 const bookingController = require('../controllers/bookingController');
 const authenticateToken = require('../middleware/authMiddleware');
-const { upload } = require('../middleware/upload');
+const { upload, profileUpload } = require('../middleware/upload');
 
 // ── Public Routes ─────────────────────────────────────────────────────────────
 
@@ -62,38 +62,19 @@ router.post('/:id/pay-razorpay/verify', authenticateToken, bookingController.ver
 // PATCH /api/bookings/:id/pay (DISABLED per Decision 1A)
 router.patch('/:id/pay', authenticateToken, bookingController.payBooking);
 
-// PATCH /api/bookings/:id/return
-router.patch(
-    '/:id/return',
-    authenticateToken,
-    (req, res, next) => {
-        upload.single('returnPhoto')(req, res, function (err) {
-            if (err instanceof require('multer').MulterError) {
-                return res.status(400).json({
-                    success: false,
-                    message: err.message,
-                });
-            }
+function conditionUpload(uploader, field) {
+    const receive = uploader.single(field);
+    return (req, res, next) => receive(req, res, err => {
+        if (!err) return next();
+        const message = err.message === 'INVALID_FILE_TYPE'
+            ? 'Choose a JPEG, PNG or WebP photo.'
+            : err.code === 'LIMIT_FILE_SIZE' ? 'Choose a photo up to 5 MB.' : 'Invalid photo upload.';
+        return res.status(400).json({ success: false, message });
+    });
+}
 
-            if (err && err.message === 'INVALID_FILE_TYPE') {
-                return res.status(400).json({
-                    success: false,
-                    message:
-                        'Invalid file type. Only JPEG, PNG, and WebP are allowed.',
-                });
-            }
-
-            if (err) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'File upload error.',
-                });
-            }
-
-            next();
-        });
-    },
-    bookingController.returnBooking
-);
+router.patch('/:id/return', authenticateToken, conditionUpload(upload, 'returnPhoto'), bookingController.returnBooking);
+router.patch('/:id/pickup-condition', authenticateToken, conditionUpload(profileUpload, 'pickupPhoto'), bookingController.recordPickupCondition);
+router.get('/:id/condition', authenticateToken, bookingController.getCondition);
 
 module.exports = router;

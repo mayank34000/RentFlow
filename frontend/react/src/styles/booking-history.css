@@ -640,3 +640,12 @@ body.light-theme .mode-toggle-btn.lending-btn.active {
     color: #ffffff;
 }
 
+
+.condition-comparison {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    margin-top: 8px;
+}
+.condition-comparison section { flex: 1 1 140px; overflow-wrap: anywhere; }
+.condition-comparison img { max-width: 100%; max-height: 180px; object-fit: contain; }

@@ -193,6 +193,11 @@ const bookingSchema = new mongoose.Schema(
         },
 
         // ── Return Condition (Phase 2 — Multer upload) ────────────────────────
+        pickupConditionAt: { type: Date, default: null },
+        pickupConditionNote: { type: String, maxlength: 500 },
+        pickupPhotoType: String,
+        pickupPhoto: { type: Buffer, select: false },
+
         returnPhoto: {
             type: String,
             default: null,

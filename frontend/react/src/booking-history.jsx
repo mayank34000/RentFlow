@@ -159,6 +159,41 @@ function resolveImageUrl(img, category) {
     return img;
 }
 
+function ConditionComparison({ bookingId }) {
+    const [open, setOpen] = useState(false);
+    const [records, setRecords] = useState(null);
+    const [error, setError] = useState('');
+    useEffect(() => {
+        if (!open) return;
+        let selected = true;
+        setRecords(null);
+        setError('');
+        apiRequest(`/api/bookings/${bookingId}/condition`).then(({ data }) => {
+            if (selected) setRecords(data.data);
+        }).catch(err => { if (selected) setError(err.message); });
+        return () => { selected = false; };
+    }, [open, bookingId]);
+    return (
+        <details onToggle={e => setOpen(e.currentTarget.open)}>
+            <summary>Item condition</summary>
+            {open && (error ? <p role="alert">{error}</p> : !records ? <p>Loading records…</p> : (
+                <div className="condition-comparison">
+                    {[['Pickup', records.pickup], ['Return', records.returned]].map(([title, record]) => (
+                        <section key={title}>
+                            <strong>{title}</strong>
+                            {record ? <>
+                                <p>{record.at && formatDate(record.at)}</p>
+                                {record.photo ? <img src={record.photo} alt={title + ' condition'} /> : <p>Photo unavailable</p>}
+                                <p>{record.note || 'No note recorded.'}</p>
+                            </> : <p>No {title.toLowerCase()} record.</p>}
+                        </section>
+                    ))}
+                </div>
+            ))}
+        </details>
+    );
+}
+
 /**
  * Maps a backend booking object (with populated listing/lender) to
  * the shape the existing UI cards expect.
@@ -202,6 +237,7 @@ function mapBookingToUI(booking) {
         depositPaise: booking.depositPaise || 0,
         fundsState: booking.fundsState || 'NONE',
         createdAt: booking.createdAt,
+        pickupConditionAt: booking.pickupConditionAt,
         returnedAt: booking.returnedAt || null,
         disputeReason: booking.disputeReason || '',
         completedAt: booking.completedAt || null,
@@ -695,7 +731,8 @@ export default function BookingHistory() {
 
     // ── Return Item ───────────────────────────────────────────────────────────
 
-    const submitReturn = async (e) => {
+    const isPickup = returnModal.kind === 'pickup';
+    const submitCondition = async (e) => {
         e.preventDefault();
         if (!returnModal.bookingId) return;
 
@@ -703,17 +740,17 @@ export default function BookingHistory() {
 
         try {
             const formData = new FormData();
-            if (returnModal.note) formData.append('returnNote', returnModal.note);
-            if (returnModal.file) formData.append('returnPhoto', returnModal.file);
+            if (returnModal.note) formData.append(isPickup ? 'pickupNote' : 'returnNote', returnModal.note);
+            if (returnModal.file) formData.append(isPickup ? 'pickupPhoto' : 'returnPhoto', returnModal.file);
 
-            const { data } = await apiRequest(`/api/bookings/${returnModal.bookingId}/return`, {
+            const { data } = await apiRequest(`/api/bookings/${returnModal.bookingId}/${isPickup ? 'pickup-condition' : 'return'}`, {
                 method: 'PATCH',
                 body: formData
             });
 
             if (data?.success) {
                 setReturnModal({ show: false, bookingId: null, file: null, note: '', loading: false, error: '' });
-                window.location.reload();
+                await loadData(viewMode);
             } else {
                 setReturnModal(prev => ({ ...prev, error: data?.message || 'Failed to return item.' }));
             }
@@ -1012,6 +1049,8 @@ export default function BookingHistory() {
                                                         ? (item.paymentStatus === 'PAID' ? 'Approved (Paid)' : 'Approved (Payment Due)')
                                                         : item.status}
                                                 </div>
+                                                {['Active', 'Overdue', 'Returned', 'Completed', 'Disputed'].includes(item.status) &&
+                                                    <ConditionComparison bookingId={item.id} />}
                                                 {actionError[item.id] && (
                                                     <div style={{ color: '#ef4444', fontSize: '0.8rem', marginTop: 4 }}>
                                                         {actionError[item.id]}
@@ -1045,6 +1084,11 @@ export default function BookingHistory() {
                                             {/* Actions for Borrower */}
                                             {viewMode === 'borrowing' && (
                                                 <>
+                                                    {item.status === 'Active' && !item.pickupConditionAt && new Date(item.endDate) > Date.now() && (
+                                                        <button type="button" className="btn-receipt" onClick={() => setReturnModal({
+                                                            show: true, kind: 'pickup', bookingId: item.id, file: null, note: '', loading: false, error: ''
+                                                        })}>Record pickup condition</button>
+                                                    )}
                                                     {item.status === 'Approved' && item.paymentStatus === 'AWAITING_PAYMENT' && (
                                                         <button
                                                             className="btn-primary"
@@ -1258,26 +1302,28 @@ export default function BookingHistory() {
                         </svg>
                     </button>
 
-                    <h3 className="modal-title">Return Item</h3>
+                    <h3 className="modal-title">{isPickup ? 'Record pickup condition' : 'Return Item'}</h3>
                     {returnModal.error && (
                         <div style={{ color: '#ef4444', marginBottom: 15, fontSize: '0.9rem' }}>{returnModal.error}</div>
                     )}
-                    <form onSubmit={submitReturn}>
+                    <form key={String(returnModal.show) + returnModal.bookingId + returnModal.kind} onSubmit={submitCondition}>
                         <div style={{ marginBottom: 15 }}>
-                            <label style={{ display: 'block', marginBottom: 5, color: '#b0b8c6', fontSize: '0.9rem' }}>Return Photo (Required)</label>
+                            <label style={{ display: 'block', marginBottom: 5, color: '#b0b8c6', fontSize: '0.9rem' }}>{isPickup ? 'Pickup photo (required)' : 'Return photo (required)'}</label>
                             <input
                                 type="file"
-                                accept="image/*"
+                                accept="image/jpeg,image/png,image/webp"
                                 required
                                 onChange={e => setReturnModal(prev => ({ ...prev, file: e.target.files[0] }))}
                                 style={{ width: '100%', padding: '10px', background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 8, color: '#fff' }}
                             />
                         </div>
                         <div style={{ marginBottom: 20 }}>
-                            <label style={{ display: 'block', marginBottom: 5, color: '#b0b8c6', fontSize: '0.9rem' }}>Return Note (Optional)</label>
+                            <label style={{ display: 'block', marginBottom: 5, color: '#b0b8c6', fontSize: '0.9rem' }}>{isPickup ? 'Pickup condition note (required)' : 'Return note (optional)'}</label>
                             <textarea
                                 rows="3"
-                                placeholder="Condition of the item upon return..."
+                                placeholder={isPickup ? 'Describe the condition at pickup' : 'Describe the condition at return'}
+                                required={isPickup}
+                                maxLength={500}
                                 value={returnModal.note}
                                 onChange={e => setReturnModal(prev => ({ ...prev, note: e.target.value }))}
                                 style={{ width: '100%', padding: '10px', background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 8, color: '#fff' }}
@@ -1288,7 +1334,7 @@ export default function BookingHistory() {
                             className="btn-primary-full"
                             disabled={returnModal.loading}
                         >
-                            {returnModal.loading ? 'Submitting...' : 'Confirm Return'}
+                            {returnModal.loading ? 'Saving…' : isPickup ? 'Save pickup record' : 'Confirm Return'}
                         </button>
                     </form>
                 </div>
