@@ -9,7 +9,7 @@ const WalletLedger = require('../models/WalletLedger');
 const TopupOrder = require('../models/TopupOrder');
 const { getOrCreateWallet, getRazorpayClient } = require('./walletController');
 const { validatePaymentVerification } = require('razorpay/dist/utils/razorpay-utils');
-const { sendBookingApprovalEmail, bookingLink, sendReceiptEmail } = require('../utils/emailService');
+const { bookingLink, sendReceiptEmail } = require('../utils/emailService');
 const { buildReceipt } = require('../utils/receiptEmail');
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -1213,49 +1213,6 @@ exports.cancelBooking = async (req, res) => {
     }
 };
 
-// Claim a due email so concurrent retries do not send it twice. A stopped
-// process releases its claim after a minute; the provider key stays the same.
-async function deliverApprovalEmail(bookingId, lenderId) {
-    const now = new Date();
-    const retryAt = new Date(now.getTime() + 60000);
-    const booking = await Booking.findOneAndUpdate({
-        _id: bookingId, lender: lenderId, status: 'Approved', paymentStatus: 'AWAITING_PAYMENT',
-        paymentDueAt: { $gt: now }, startDate: { $gt: now }, approvalEmailSentAt: null,
-        approvalEmailRetryAt: { $type: 'date', $lte: now }
-    }, { $set: { approvalEmailRetryAt: retryAt } }, { new: true })
-        .populate('renter', 'email').populate('listing', 'title');
-    if (!booking) return 'unavailable';
-
-    const claim = { _id: bookingId, approvalEmailRetryAt: retryAt };
-    try {
-        await sendBookingApprovalEmail(booking);
-    } catch (err) {
-        console.warn('[Mail] Booking approval email was not confirmed:', err.message);
-        await Booking.updateOne(claim, { $set: { approvalEmailRetryAt: new Date() } });
-        return 'failed';
-    }
-    await Booking.updateOne(claim, { $set: { approvalEmailSentAt: new Date(), approvalEmailRetryAt: null } });
-    return 'sent';
-}
-
-exports.retryApprovalEmail = async (req, res) => {
-    if (!mongoose.isValidObjectId(req.params.id)) {
-        return res.status(400).json({ success: false, message: 'Invalid booking ID.' });
-    }
-    try {
-        const result = await deliverApprovalEmail(req.params.id, req.user._id);
-        if (result === 'unavailable') {
-            return res.status(409).json({ success: false, message: 'No approval email is available to retry for this account.' });
-        }
-        if (result === 'failed') {
-            return res.status(503).json({ success: false, message: 'The approval email could not be sent. You can retry later.' });
-        }
-        return res.json({ success: true, message: 'Approval email sent.' });
-    } catch {
-        return res.status(503).json({ success: false, message: 'Email delivery could not be confirmed. Refresh and try again.' });
-    }
-};
-
 /**
  * PATCH /api/bookings/:id/approve
  * Approve a booking. Allowed from Pending. Only listing owner can approve.
@@ -1341,10 +1298,6 @@ exports.approveBooking = async (req, res) => {
             });
         }
 
-        // Only a booking that passed the conflict check may send a payment link.
-        updated.approvalEmailRetryAt = new Date();
-        await Booking.updateOne({ _id: updated._id }, { $set: { approvalEmailRetryAt: updated.approvalEmailRetryAt } });
-
         // Auto-reject any overlapping Pending requests on the same listing
         const overlappingPending = await Booking.find({
             listing: updated.listing,
@@ -1363,19 +1316,10 @@ exports.approveBooking = async (req, res) => {
             // (Stage 6: if rejected and fundsState === 'HELD', release held funds)
         }
 
-        let approvalEmail;
-        let approvedBooking = updated;
-        try {
-            approvalEmail = await deliverApprovalEmail(updated._id, req.user._id);
-            approvedBooking = await Booking.findById(updated._id) || updated;
-        } catch {
-            approvalEmail = 'unconfirmed';
-        }
         return res.status(200).json({
             success: true,
             message: 'Booking approved successfully',
-            approvalEmail,
-            data: approvedBooking
+            data: updated
         });
     } catch (err) {
         return res.status(500).json({ success: false, message: 'Internal server error' });
