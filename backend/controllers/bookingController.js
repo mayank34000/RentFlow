@@ -64,13 +64,13 @@ function getLatestConflictEndDate(overlappingBookings) {
  * AND its end date is after the new start date.
  * Ignored statuses: Cancelled, Rejected, Expired.
  */
-const checkBookingOverlap = async (listingId, newStartDate, newEndDate) => {
+const checkBookingOverlap = async (listingId, newStartDate, newEndDate, session = null) => {
     const overlappingBookings = await Booking.find({
         listing: listingId,
         status: { $nin: ['Cancelled', 'Rejected', 'Expired'] },
         startDate: { $lt: newEndDate },
         endDate: { $gt: newStartDate }
-    }).select('_id startDate endDate status');
+    }).select('_id startDate endDate status').session(session);
 
     return overlappingBookings;
 };
@@ -333,7 +333,7 @@ async function applyLifecycleTransitions(bookingDocs) {
         else if (doc.status === 'Active') {
             if (doc.endDate && now >= new Date(doc.endDate)) {
                 const claimed = await Booking.findOneAndUpdate(
-                    { _id: doc._id, status: 'Active' },
+                    { _id: doc._id, status: 'Active', endDate: { $lte: now } },
                     { status: 'Completed', completedAt: now },
                     { new: true }
                 );
@@ -406,7 +406,7 @@ if (hygieneTimer.unref) hygieneTimer.unref();
  * Create a new booking.
  */
 // Pure function to calculate legacy pricing rules
-function calculatePricing(listing, startDate, endDate) {
+function chargedRentalDays(startDate, endDate) {
     const diffMs = endDate.getTime() - startDate.getTime();
     const totalHours = diffMs / (1000 * 60 * 60);
 
@@ -427,6 +427,11 @@ function calculatePricing(listing, startDate, endDate) {
         chargedDays = fullDays + (remainingHours < 12 ? 0.5 : 1);
     }
 
+    return chargedDays;
+}
+
+function calculatePricing(listing, startDate, endDate) {
+    const chargedDays = chargedRentalDays(startDate, endDate);
     // Policy: prorate weekly prices over 7 days and monthly prices over
     // fixed 30-day periods. These are not started-week/calendar-month charges.
     const period = String(listing.period || 'day').trim().toLowerCase();
@@ -579,7 +584,7 @@ exports.createBooking = async (req, res) => {
         }
 
         // Validation: Availability (Overlap check)
-        const overlappingBookings = await checkBookingOverlap(listingId, parsedStart, parsedEnd);
+        const overlappingBookings = await checkBookingOverlap(listing._id, parsedStart, parsedEnd);
         if (overlappingBookings.length > 0) {
             const availableFrom = getLatestConflictEndDate(overlappingBookings);
             const formattedDate = formatHumanDateTime(availableFrom);
@@ -614,6 +619,16 @@ exports.createBooking = async (req, res) => {
         });
 
         const savedBooking = await newBooking.save();
+        // A payment can extend another booking between our initial check and insert.
+        await Listing.updateOne({ _id: listing._id }, { $inc: { calendarRevision: 1 } });
+        const concurrent = await Booking.exists({
+            _id: { $ne: savedBooking._id }, listing: listing._id, status: 'Active',
+            startDate: { $lt: parsedEnd }, endDate: { $gt: parsedStart }
+        });
+        if (concurrent) {
+            await Booking.updateOne({ _id: savedBooking._id, status: 'Pending' }, { status: 'Rejected' });
+            return res.status(409).json({ success: false, message: 'Those dates are no longer available.' });
+        }
 
         res.status(201).json({
             success: true,
@@ -919,6 +934,126 @@ exports.getBookingById = async (req, res) => {
             return res.status(503).json({ success: false, message: 'Referenced model not available yet' });
         }
         return res.status(500).json({ success: false, message: 'Internal server error' });
+    }
+};
+
+function activeExtensionBooking(id, role, user) {
+    return { _id: id, [role]: user, status: 'Active', paymentStatus: 'PAID',
+        fundsState: 'HELD', endDate: { $gt: new Date() } };
+}
+
+function extensionError(res, status, message) {
+    return res.status(status).json({ success: false, message });
+}
+
+exports.requestExtension = async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return extensionError(res, 400, 'Invalid booking ID.');
+    const until = typeof req.body?.until === 'string' ? new Date(req.body.until) : null;
+    if (!until || !Number.isFinite(until.getTime())) {
+        return extensionError(res, 400, 'Choose a valid end date.');
+    }
+    try {
+        const filter = activeExtensionBooking(req.params.id, 'renter', req.user._id);
+        const booking = await Booking.findOne(filter);
+        if (!booking) return extensionError(res, 409, 'Only the renter can extend an active paid booking.');
+        if (until - booking.endDate < 3600000 || until - booking.startDate > 90 * 86400000) {
+            return extensionError(res, 400, 'Add at least one hour and keep the rental within 90 days.');
+        }
+        if ((await checkBookingOverlap(booking.listing, booking.endDate, until)).length) {
+            return extensionError(res, 409, 'The listing is unavailable during the extra dates.');
+        }
+        const extraDays = chargedRentalDays(booking.endDate, until);
+        const subtotalPaise = Math.round(extraDays * booking.pricePerDay * 100);
+        const feePaise = Math.round(subtotalPaise / 100 * 0.02) * 100;
+        if (!Number.isSafeInteger(subtotalPaise + feePaise) || subtotalPaise < 0 || !Number.isFinite(booking.pricePerDay)) {
+            return extensionError(res, 409, 'The saved rental rate is unavailable for an extension quote.');
+        }
+        const extension = { _id: new mongoose.Types.ObjectId(), from: booking.endDate, until, extraDays,
+            subtotalPaise, feePaise, status: 'Requested', paymentStatus: 'Unpaid' };
+        const result = await Booking.updateOne({ ...filter, endDate: booking.endDate,
+            'extensions.status': { $nin: ['Requested', 'Approved'] } }, { $push: { extensions: extension } });
+        if (!result.modifiedCount) return extensionError(res, 409, 'An extension is already open or the rental has changed.');
+        return res.status(201).json({ success: true, data: extension });
+    } catch {
+        return extensionError(res, 500, 'Could not request the extension.');
+    }
+};
+
+exports.reviewExtension = async (req, res) => {
+    const { id, extensionId } = req.params;
+    const action = req.body?.action;
+    if (![id, extensionId].every(v => mongoose.isValidObjectId(v)) || !['approve', 'decline', 'withdraw'].includes(action)) {
+        return extensionError(res, 400, 'Invalid extension decision.');
+    }
+    try {
+        const filter = activeExtensionBooking(id, action === 'withdraw' ? 'renter' : 'lender', req.user._id);
+        const booking = await Booking.findOne(filter);
+        const ext = booking?.extensions.id(extensionId);
+        if (!ext || !(ext.status === 'Requested' || (action === 'withdraw' && ext.status === 'Approved'))) return extensionError(res, 409, 'No request is available for review.');
+        if (action === 'approve' && (await checkBookingOverlap(booking.listing, ext.from, ext.until)).length) {
+            return extensionError(res, 409, 'The extra dates are no longer available.');
+        }
+        const status = { approve: 'Approved', decline: 'Declined', withdraw: 'Withdrawn' }[action];
+        const updated = await Booking.updateOne({ ...filter, endDate: ext.from,
+            extensions: { $elemMatch: { _id: ext._id, status: ext.status } }
+        }, { $set: { 'extensions.$.status': status } });
+        if (!updated.modifiedCount) return extensionError(res, 409, 'The request has changed.');
+        return res.json({ success: true, data: { ...ext.toObject(), status } });
+    } catch {
+        return extensionError(res, 500, 'Could not review the extension.');
+    }
+};
+
+exports.payExtension = async (req, res) => {
+    const { id, extensionId } = req.params;
+    if (![id, extensionId].every(v => mongoose.isValidObjectId(v))) return extensionError(res, 400, 'Invalid extension.');
+    try {
+        // Commit the hold, ledger entry and accepted dates together. A retry sees Paid.
+        const outcome = await mongoose.connection.transaction(async session => {
+            const booking = await Booking.findOne({ _id: id, renter: req.user._id }).session(session);
+            const ext = booking?.extensions.id(extensionId);
+            if (!ext) return { error: 'Extension unavailable for this account.' };
+            if (ext.status === 'Paid') return { data: ext };
+            if (ext.status !== 'Approved' || booking.status !== 'Active' || booking.fundsState !== 'HELD'
+                || booking.paymentStatus !== 'PAID' || booking.endDate <= new Date() || +booking.endDate !== +ext.from) {
+                return { error: 'The extension is no longer payable.' };
+            }
+            const calendar = await getListingModel().updateOne({ _id: booking.listing }, { $inc: { calendarRevision: 1 } }, { session });
+            if (!calendar.matchedCount || (await checkBookingOverlap(booking.listing, ext.from, ext.until, session)).length) {
+                return { error: 'The extra dates are no longer available.' };
+            }
+            const amount = ext.subtotalPaise + ext.feePaise;
+            if (amount > 0) {
+                const wallet = await Wallet.findOneAndUpdate({ user: req.user._id, balancePaise: { $gte: amount } },
+                    { $inc: { balancePaise: -amount, lockedPaise: amount } }, { new: true, session });
+                if (!wallet) {
+                    ext.paymentStatus = 'Insufficient funds';
+                    await booking.save({ session });
+                    return { error: 'Insufficient wallet balance. Add funds and retry.' };
+                }
+                await WalletLedger.create([{ wallet: wallet._id, user: req.user._id, booking: id,
+                    type: 'RENTAL_HOLD', idempotencyKey: `EXTENSION_HOLD:${extensionId}`,
+                    balanceDeltaPaise: -amount, lockedDeltaPaise: amount, balanceAfterPaise: wallet.balancePaise,
+                    lockedAfterPaise: wallet.lockedPaise, note: 'Additional rental time' }], { session });
+            }
+            booking.endDate = ext.until;
+            booking.totalDays += ext.extraDays;
+            booking.subtotal = (Math.round(booking.subtotal * 100) + ext.subtotalPaise) / 100;
+            booking.platformFee += ext.feePaise / 100;
+            booking.total = (Math.round(booking.total * 100) + amount) / 100;
+            booking.rentalPaise += amount;
+            booking.commissionPaise += ext.feePaise;
+            ext.status = 'Paid';
+            ext.paymentStatus = 'Paid';
+            ext.paidAt = new Date();
+            await booking.save({ session });
+            return { data: ext };
+        });
+        if (outcome.error) return extensionError(res, 409, outcome.error);
+        return res.json({ success: true, data: outcome.data });
+    } catch (err) {
+        if (err.code === 20) return extensionError(res, 503, 'Extension payments require a transaction-capable MongoDB deployment.');
+        return extensionError(res, 500, 'Could not confirm payment. Refresh the booking before retrying.');
     }
 };
 

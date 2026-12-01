@@ -22,6 +22,9 @@ router.get('/lender', authenticateToken, bookingController.getLenderBookings);
 router.post('/', authenticateToken, bookingController.createBooking);
 
 // GET /api/bookings/:id
+router.post('/:id/extensions', authenticateToken, bookingController.requestExtension);
+router.patch('/:id/extensions/:extensionId', authenticateToken, bookingController.reviewExtension);
+router.post('/:id/extensions/:extensionId/pay', authenticateToken, bookingController.payExtension);
 router.get('/:id/pickup', authenticateToken, bookingController.getPickup);
 router.patch('/:id/pickup', authenticateToken, bookingController.updatePickup);
 router.get('/:id/receipt', authenticateToken, bookingController.getSettledReceipt);

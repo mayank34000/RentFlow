@@ -61,6 +61,17 @@ const bookingSchema = new mongoose.Schema(
             required: true,
         },
 
+        extensions: [{
+            from: Date,
+            until: Date,
+            extraDays: Number,
+            subtotalPaise: Number,
+            feePaise: Number,
+            status: { type: String, enum: ['Requested', 'Approved', 'Declined', 'Withdrawn', 'Paid'] },
+            paymentStatus: { type: String, enum: ['Unpaid', 'Insufficient funds', 'Paid'] },
+            paidAt: Date
+        }],
+
         pickup: {
             revision: { type: Number, default: 0 },
             pending: { type: pickupPlanSchema, default: null },

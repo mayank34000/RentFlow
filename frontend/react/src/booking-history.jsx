@@ -159,6 +159,65 @@ function resolveImageUrl(img, category) {
     return img;
 }
 
+function RentalExtension({ item, borrowing, refresh }) {
+    const [until, setUntil] = useState('');
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const latest = item.extensions.at(-1);
+    const open = latest && ['Requested', 'Approved'].includes(latest.status);
+    const active = item.status === 'Active' && item.paymentStatus === 'PAID' &&
+        item.fundsState === 'HELD' && new Date(item.endDate) > Date.now();
+    if (!latest && !(borrowing && active)) return null;
+
+    async function submit(action) {
+        setBusy(true);
+        setError('');
+        try {
+            const path = `/api/bookings/${item.id}/extensions`;
+            if (action === 'request') {
+                await apiRequest(path, { method: 'POST', body: { until: new Date(until).toISOString() } });
+            } else if (action === 'pay') {
+                await apiRequest(`${path}/${latest._id}/pay`, { method: 'POST' });
+            } else {
+                await apiRequest(`${path}/${latest._id}`, { method: 'PATCH', body: { action } });
+            }
+            await refresh();
+        } catch (err) {
+            setError(err.message || 'Could not update the extension.');
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    return (
+        <details className="rental-extension">
+            <summary>Rental extension{open ? ` · ${latest.status}` : ''}</summary>
+            {latest && <div>
+                <p>{formatDate(latest.from)} to {formatDate(latest.until)}</p>
+                <p>Extra rent {formatCost(latest.subtotalPaise)} + fee {formatCost(latest.feePaise)}
+                    {' = '}{formatCost(latest.subtotalPaise + latest.feePaise)}</p>
+                <p>{latest.status} · Payment: {latest.paymentStatus}</p>
+            </div>}
+            {active && borrowing && !open && <form onSubmit={e => { e.preventDefault(); submit('request'); }}>
+                <label>Requested end time <input type="datetime-local" required value={until}
+                    onChange={e => setUntil(e.target.value)} /></label>
+                <button className="btn-receipt" disabled={busy}>Request extension</button>
+            </form>}
+            {active && !borrowing && latest?.status === 'Requested' && <>
+                <button type="button" className="btn-receipt" disabled={busy} onClick={() => submit('approve')}>Approve extension</button>
+                <button type="button" className="btn-receipt" disabled={busy} onClick={() => submit('decline')}>Decline extension</button>
+            </>}
+            {active && borrowing && latest?.status === 'Approved' &&
+                <button type="button" className="btn-primary" disabled={busy} onClick={() => submit('pay')}>
+                    Pay {formatCost(latest.subtotalPaise + latest.feePaise)} from wallet
+                </button>}
+            {active && borrowing && open &&
+                <button type="button" className="btn-receipt" disabled={busy} onClick={() => submit('withdraw')}>Withdraw request</button>}
+            {error && <p role="alert">{error}</p>}
+        </details>
+    );
+}
+
 function ConditionComparison({ bookingId }) {
     const [open, setOpen] = useState(false);
     const [records, setRecords] = useState(null);
@@ -237,6 +296,7 @@ function mapBookingToUI(booking) {
         depositPaise: booking.depositPaise || 0,
         fundsState: booking.fundsState || 'NONE',
         createdAt: booking.createdAt,
+        extensions: booking.extensions || [],
         pickupConditionAt: booking.pickupConditionAt,
         returnedAt: booking.returnedAt || null,
         disputeReason: booking.disputeReason || '',
@@ -1051,6 +1111,7 @@ export default function BookingHistory() {
                                                 </div>
                                                 {['Active', 'Overdue', 'Returned', 'Completed', 'Disputed'].includes(item.status) &&
                                                     <ConditionComparison bookingId={item.id} />}
+                                                <RentalExtension item={item} borrowing={viewMode === 'borrowing'} refresh={() => loadData(viewMode)} />
                                                 {actionError[item.id] && (
                                                     <div style={{ color: '#ef4444', fontSize: '0.8rem', marginTop: 4 }}>
                                                         {actionError[item.id]}
