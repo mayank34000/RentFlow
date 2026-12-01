@@ -1208,31 +1208,34 @@ exports.getPaymentQuote = async (req, res) => {
             return res.status(403).json({ success: false, message: 'Only the booker can view the payment quote.' });
         }
 
-        await applyLifecycleTransitions([booking]);
-
+        res.set('Cache-Control', 'no-store');
+        const deadline = booking.paymentDueAt && booking.paymentDueAt < booking.startDate
+            ? booking.paymentDueAt : booking.startDate;
+        if (booking.status === 'Expired' ||
+            (booking.status === 'Approved' && booking.paymentStatus !== 'PAID' && deadline <= new Date())) {
+            return res.status(400).json({ success: false, status: 'Expired', message: 'This payment window has expired.' });
+        }
         if (booking.status !== 'Approved') {
             return res.status(400).json({
-                success: false,
-                message: `Booking is in ${booking.status} status and cannot be paid.`,
-                status: booking.status
+                success: false, status: booking.status, paymentStatus: booking.paymentStatus,
+                message: `Booking status: ${booking.status}.${booking.paymentStatus === 'PAID' ? ' This booking has already been paid.' : ' No payment is available.'}`
             });
         }
-
         if (booking.paymentStatus === 'PAID') {
             return res.status(400).json({
-                success: false,
-                message: 'This booking has already been paid.',
-                paymentStatus: 'PAID'
+                success: false, paymentStatus: 'PAID', message: 'This booking has already been paid.'
             });
         }
 
-        const subtotalPaise = Math.round((booking.subtotal || 0) * 100);
-        const platformFeePaise = Math.round((booking.platformFee !== undefined ? booking.platformFee : (booking.subtotal || 0) * 0.02) * 100);
+        // The payment handlers use the approved rental amount (including the fee).
+        const rentalWithFeePaise = booking.rentalPaise || Math.round((booking.subtotal || 0) * 100);
+        const platformFeePaise = Math.min(booking.commissionPaise || 0, rentalWithFeePaise);
+        const subtotalPaise = rentalWithFeePaise - platformFeePaise;
         const depositPaise = booking.depositPaise || Math.round((booking.securityDeposit || 0) * 100);
-        const totalPaise = subtotalPaise + platformFeePaise + depositPaise;
+        const totalPaise = rentalWithFeePaise + depositPaise;
 
-        const wallet = await getOrCreateWallet(req.user._id);
-        const walletBalancePaise = wallet.balancePaise;
+        const wallet = await Wallet.findOne({ user: req.user._id }).select('balancePaise').lean();
+        const walletBalancePaise = wallet?.balancePaise || 0;
         const shortfallPaise = Math.max(0, totalPaise - walletBalancePaise);
         const canPayWithWallet = walletBalancePaise >= totalPaise;
 
@@ -1251,7 +1254,7 @@ exports.getPaymentQuote = async (req, res) => {
                 walletBalancePaise,
                 shortfallPaise,
                 canPayWithWallet,
-                paymentDueAt: booking.paymentDueAt,
+                paymentDueAt: deadline,
                 paymentStatus: booking.paymentStatus,
                 startDate: booking.startDate,
                 endDate: booking.endDate

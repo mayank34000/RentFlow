@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { apiRequest } from './services/api';
 import { GoogleLogin } from '@react-oauth/google'
 import "./styles/auth.css";
@@ -100,6 +100,7 @@ const formatTimer = (seconds) => {
 
 const Login = () => {
     const navigate = useNavigate();
+    const paymentBookingId = useLocation().state?.paymentBookingId;
 
     /*
      * Which screen is showing:
@@ -224,11 +225,11 @@ const Login = () => {
             localStorage.removeItem('rememberMe');
         }
 
-        if (user?.role === 'admin') {
-    navigate('/admin-dashboard');
-} else {
-    navigate('/');
-}
+        if (typeof paymentBookingId === 'string' && /^[a-f0-9]{24}$/i.test(paymentBookingId)) {
+            navigate(`/booking-history?pay=${paymentBookingId}`, { replace: true });
+        } else {
+            navigate(user?.role === 'admin' ? '/admin-dashboard' : '/');
+        }
     };
 
     /* ---------- Password login ---------- */

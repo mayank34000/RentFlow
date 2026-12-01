@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import '../../css/index.css';
 import './styles/booking-history.css';
 import { useTheme, useScrollHide } from './useNavbarBehavior';
@@ -152,7 +152,6 @@ export default function BookingHistory() {
 
     // ── Payment modal state (Pay After Seller Approval) ───────────────────────
     const [paymentModal, setPaymentModal] = useState({
-        show: false,
         booking: null,
         quote: null,
         loading: false,
@@ -162,6 +161,8 @@ export default function BookingHistory() {
     });
 
     const navigate = useNavigate();
+    const [searchParams, setSearchParams] = useSearchParams();
+    const paymentId = searchParams.get('pay')?.toLowerCase() ?? null;
     const [openingChatId, setOpeningChatId] = useState(null);
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -245,14 +246,14 @@ export default function BookingHistory() {
                 localStorage.removeItem('token');
                 localStorage.removeItem('user');
                 setIsLoggedIn(false);
-                navigate('/login');
+                navigate('/login', { replace: true, state: { paymentBookingId: paymentId } });
                 return;
             }
-            loadData('borrowing');
+            if (paymentId === null) loadData('borrowing');
         } else {
-            navigate('/login');
+            navigate('/login', { replace: true, state: { paymentBookingId: paymentId } });
         }
-    }, [loadData, navigate]);
+    }, [loadData, navigate, paymentId]);
 
     // Existing hook 2: Re-compute displayed orders when filter changes
     useEffect(() => {
@@ -412,52 +413,84 @@ export default function BookingHistory() {
 
     // ── Payment Handlers (Pay After Seller Approval) ───────────────────────
 
-    const handleOpenPaymentModal = async (item) => {
-        setPaymentModal({ show: true, booking: item, quote: null, loading: true, actionLoading: false, error: '', success: '' });
-        try {
-            const res = await getBookingPaymentQuote(item.id);
-            if (res?.success && res?.data) {
-                setPaymentModal(prev => ({ ...prev, quote: res.data, loading: false }));
-            } else {
-                setPaymentModal(prev => ({ ...prev, loading: false, error: res?.message || 'Failed to fetch quote.' }));
-            }
-        } catch (err) {
-            setPaymentModal(prev => ({ ...prev, loading: false, error: err.message || 'Error connecting to payment service.' }));
+    const closePaymentModal = useCallback(() => {
+        setSearchParams(prev => {
+            const next = new URLSearchParams(prev);
+            next.delete('pay');
+            return next;
+        }, { replace: true });
+    }, [setSearchParams]);
+
+    useEffect(() => {
+        if (paymentId === null) {
+            setPaymentModal(prev => prev.booking ? { ...prev, booking: null, quote: null, success: '' } : prev);
+            return;
         }
+        if (!isLoggedIn) return;
+        let selected = true;
+        setPaymentModal({ booking: { id: paymentId }, quote: null, loading: true, actionLoading: false, error: '', success: '' });
+
+        async function loadQuote() {
+            try {
+                if (!/^[a-f0-9]{24}$/i.test(paymentId)) throw new Error('Invalid booking payment link.');
+                const { data } = await getBookingPaymentQuote(paymentId);
+                if (!selected) return;
+                setPaymentModal(prev => ({
+                    ...prev, booking: { id: data.bookingId, itemTitle: data.itemTitle }, quote: data, loading: false
+                }));
+            } catch (err) {
+                if (!selected) return;
+                if (err.status === 401) {
+                    navigate('/login', { replace: true, state: { paymentBookingId: paymentId } });
+                    return;
+                }
+                const message = err.status === 403 || err.status === 404
+                    ? 'This payment link is unavailable for this account.' : err.message || 'Unable to load payment details.';
+                setPaymentModal(prev => ({ ...prev, loading: false, error: message }));
+            }
+        }
+        loadQuote();
+        return () => { selected = false; };
+    }, [isLoggedIn, paymentId, navigate]);
+
+    useEffect(() => {
+        if (!paymentModal.success || paymentModal.booking?.id !== paymentId) return;
+        const timer = setTimeout(closePaymentModal, 1200);
+        return () => clearTimeout(timer);
+    }, [paymentModal.success, paymentModal.booking, paymentId, closePaymentModal]);
+
+    const updatePayment = (id, changes) => {
+        setPaymentModal(prev => prev.booking?.id === id ? { ...prev, ...changes } : prev);
     };
 
     const handlePayFromWallet = async (bookingId) => {
-        setPaymentModal(prev => ({ ...prev, actionLoading: true, error: '', success: '' }));
+        updatePayment(bookingId, { actionLoading: true, error: '', success: '' });
         try {
             const res = await payBookingWithWallet(bookingId);
             if (res?.success) {
-                setPaymentModal(prev => ({ ...prev, actionLoading: false, success: 'Payment successful! Rental confirmed.' }));
+                updatePayment(bookingId, { actionLoading: false, success: 'Payment successful! Rental confirmed.' });
                 setActionMessage('Payment confirmed from wallet! Your rental is locked in.');
-                loadData(viewMode);
-                setTimeout(() => {
-                    setPaymentModal(prev => ({ ...prev, show: false }));
-                }, 1200);
             } else {
-                setPaymentModal(prev => ({ ...prev, actionLoading: false, error: res?.message || 'Payment failed.' }));
+                updatePayment(bookingId, { actionLoading: false, error: res?.message || 'Payment failed.' });
             }
         } catch (err) {
-            setPaymentModal(prev => ({ ...prev, actionLoading: false, error: err.message || 'Error processing wallet payment.' }));
+            updatePayment(bookingId, { actionLoading: false, error: err.message || 'Error processing wallet payment.' });
         }
     };
 
     const handlePayWithRazorpay = async (bookingId, useWallet = false) => {
         if (typeof window.Razorpay === 'undefined') {
-            setPaymentModal(prev => ({ ...prev, error: 'Razorpay gateway is not loaded. Please refresh the page.' }));
+            updatePayment(bookingId, { error: 'Razorpay gateway is not loaded. Please refresh the page.' });
             return;
         }
 
-        setPaymentModal(prev => ({ ...prev, actionLoading: true, error: '', success: '' }));
+        updatePayment(bookingId, { actionLoading: true, error: '', success: '' });
         try {
             const orderRes = await createBookingPaymentOrder(bookingId, { useWallet });
             const orderData = orderRes?.data || orderRes;
 
             if (!orderData?.orderId) {
-                setPaymentModal(prev => ({ ...prev, actionLoading: false, error: orderRes?.message || 'Failed to initialize payment gateway.' }));
+                updatePayment(bookingId, { actionLoading: false, error: orderRes?.message || 'Failed to initialize payment gateway.' });
                 return;
             }
 
@@ -473,17 +506,13 @@ export default function BookingHistory() {
                     try {
                         const verifyRes = await verifyBookingPayment(bookingId, response);
                         if (verifyRes?.success) {
-                            setPaymentModal(prev => ({ ...prev, actionLoading: false, success: 'Payment verified and rental confirmed!' }));
+                            updatePayment(bookingId, { actionLoading: false, success: 'Payment verified and rental confirmed!' });
                             setActionMessage('Payment successful via Razorpay! Your rental is confirmed.');
-                            loadData(viewMode);
-                            setTimeout(() => {
-                                setPaymentModal(prev => ({ ...prev, show: false }));
-                            }, 1200);
                         } else {
-                            setPaymentModal(prev => ({ ...prev, actionLoading: false, error: verifyRes?.message || 'Verification failed.' }));
+                            updatePayment(bookingId, { actionLoading: false, error: verifyRes?.message || 'Verification failed.' });
                         }
                     } catch (vErr) {
-                        setPaymentModal(prev => ({ ...prev, actionLoading: false, error: vErr.message || 'Verification failed.' }));
+                        updatePayment(bookingId, { actionLoading: false, error: vErr.message || 'Verification failed.' });
                     }
                 },
                 prefill: {
@@ -493,18 +522,18 @@ export default function BookingHistory() {
                 theme: { color: '#f97316' },
                 modal: {
                     ondismiss: function () {
-                        setPaymentModal(prev => ({ ...prev, actionLoading: false }));
+                        updatePayment(bookingId, { actionLoading: false });
                     }
                 }
             };
 
             const rzp = new window.Razorpay(options);
             rzp.on('payment.failed', function (resp) {
-                setPaymentModal(prev => ({ ...prev, actionLoading: false, error: resp.error?.description || 'Payment failed.' }));
+                updatePayment(bookingId, { actionLoading: false, error: resp.error?.description || 'Payment failed.' });
             });
             rzp.open();
         } catch (err) {
-            setPaymentModal(prev => ({ ...prev, actionLoading: false, error: err.message || 'Payment initiation failed.' }));
+            updatePayment(bookingId, { actionLoading: false, error: err.message || 'Payment initiation failed.' });
         }
     };
 
@@ -706,6 +735,9 @@ export default function BookingHistory() {
     const firstName = currentUser ? (currentUser.name || currentUser.username || currentUser.userfname || 'User').split(' ')[0] : 'User';
     const savedImage = currentUser ? (localStorage.getItem('profileImage') || '../assets/profile.png') : '../assets/profile.png';
     const premiumText = (currentUser && currentUser.isPro) ? 'Pro Member' : 'Premium';
+
+    const quoteExpired = paymentModal.quote && Date.now() >= new Date(paymentModal.quote.paymentDueAt).getTime();
+    const paymentDisabled = paymentModal.actionLoading || Boolean(paymentModal.success) || quoteExpired;
 
     const FILTERS = ['All', 'Pending', 'Approved', 'Active', 'Returned', 'Completed', 'Other'];
 
@@ -976,7 +1008,11 @@ export default function BookingHistory() {
                                                                 alignItems: 'center',
                                                                 gap: 6
                                                             }}
-                                                            onClick={() => handleOpenPaymentModal(item)}
+                                                            onClick={() => setSearchParams(prev => {
+                                                                const next = new URLSearchParams(prev);
+                                                                next.set('pay', item.id);
+                                                                return next;
+                                                            })}
                                                         >
                                                             💳 Pay Now · ₹{item.grandTotal.toLocaleString('en-IN')}
                                                         </button>
@@ -1224,14 +1260,14 @@ export default function BookingHistory() {
 
             {/* ── Payment Modal (Pay After Approval) ── */}
             <div
-                className={`modal-backdrop${paymentModal.show ? ' show' : ''}`}
+                className={`modal-backdrop${paymentId !== null && paymentModal.booking?.id === paymentId ? ' show' : ''}`}
                 id="payment-modal"
-                onClick={e => { if (e.target.id === 'payment-modal' && !paymentModal.actionLoading) setPaymentModal(m => ({ ...m, show: false })); }}
+                onClick={e => { if (e.target.id === 'payment-modal' && !paymentModal.actionLoading) closePaymentModal(); }}
             >
                 <div className="modal-card" style={{ maxWidth: 520 }}>
                     <button
                         className="modal-close"
-                        onClick={() => setPaymentModal(m => ({ ...m, show: false }))}
+                        onClick={closePaymentModal}
                         disabled={paymentModal.actionLoading}
                     >
                         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -1240,7 +1276,7 @@ export default function BookingHistory() {
                     </button>
 
                     <h3 className="modal-title">Pay for Rental</h3>
-                    {paymentModal.booking && (
+                    {paymentModal.quote && (
                         <p style={{ color: '#94a3b8', fontSize: '0.9rem', marginBottom: 16 }}>
                             Lender approved your request for <strong style={{ color: '#fff' }}>{paymentModal.booking.itemTitle}</strong>. Complete payment to confirm and lock in your rental.
                         </p>
@@ -1307,9 +1343,9 @@ export default function BookingHistory() {
                             </div>
 
                             {/* Payment Deadline Countdown */}
-                            {paymentModal.booking?.id && countdowns['due_' + paymentModal.booking.id] && (
+                            {paymentModal.quote.paymentDueAt && (
                                 <div style={{ fontSize: '0.85rem', color: '#f59e0b', textAlign: 'center', fontWeight: 500 }}>
-                                    ⏳ Payment deadline: {countdowns['due_' + paymentModal.booking.id]}
+                                    {quoteExpired ? 'Payment window expired' : 'Pay by'} · {formatDate(paymentModal.quote.paymentDueAt)}
                                 </div>
                             )}
 
@@ -1325,7 +1361,7 @@ export default function BookingHistory() {
                                         cursor: paymentModal.quote.canPayWithWallet ? 'pointer' : 'not-allowed',
                                         opacity: paymentModal.quote.canPayWithWallet ? 1 : 0.65
                                     }}
-                                    disabled={!paymentModal.quote.canPayWithWallet || paymentModal.actionLoading}
+                                    disabled={!paymentModal.quote.canPayWithWallet || paymentDisabled}
                                     onClick={() => handlePayFromWallet(paymentModal.booking.id)}
                                 >
                                     {paymentModal.actionLoading ? 'Processing...' : `Pay Full from Wallet (₹${(paymentModal.quote.totalAmountPaise / 100).toLocaleString('en-IN')})`}
@@ -1337,7 +1373,7 @@ export default function BookingHistory() {
                                         type="button"
                                         className="btn-primary-full"
                                         style={{ backgroundColor: '#6366f1', borderColor: '#6366f1' }}
-                                        disabled={paymentModal.actionLoading}
+                                        disabled={paymentDisabled}
                                         onClick={() => handlePayWithRazorpay(paymentModal.booking.id, true)}
                                     >
                                         {paymentModal.actionLoading ? 'Connecting...' : `Split: Use Wallet (₹${(paymentModal.quote.walletBalancePaise / 100).toLocaleString('en-IN')}) + Pay Remainder (₹${(paymentModal.quote.shortfallPaise / 100).toLocaleString('en-IN')})`}
@@ -1349,7 +1385,7 @@ export default function BookingHistory() {
                                     type="button"
                                     className="btn-primary-full"
                                     style={{ backgroundColor: '#f97316', borderColor: '#f97316' }}
-                                    disabled={paymentModal.actionLoading}
+                                    disabled={paymentDisabled}
                                     onClick={() => handlePayWithRazorpay(paymentModal.booking.id, false)}
                                 >
                                     {paymentModal.actionLoading ? 'Connecting Gateway...' : `Pay Full via Razorpay (₹${(paymentModal.quote.totalAmountPaise / 100).toLocaleString('en-IN')})`}
