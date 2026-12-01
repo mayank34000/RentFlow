@@ -681,6 +681,72 @@ exports.checkAvailability = async (req, res) => {
 
 // ── Read / CRUD Operations ────────────────────────────────────────────────────
 
+// A wallet top-up funds the wallet. Only the renter's booking entries count here.
+const costEntryTypes = ['RENTAL_HOLD', 'DEPOSIT_HOLD', 'RENTAL_RELEASE', 'DEPOSIT_RELEASE',
+    'RENTAL_SETTLE', 'DEPOSIT_DEDUCTION'];
+
+function bookingCosts(booking, amounts) {
+    const cancelled = ['Cancelled', 'Expired', 'Rejected'].includes(booking.status);
+    const paymentExpected = booking.paidAt || booking.razorpayPaymentId || booking.paymentStatus === 'PAID'
+        || ['HELD', 'SETTLED'].includes(booking.fundsState)
+        || ['Active', 'Returned', 'Disputed', 'Overdue', 'Completed'].includes(booking.status)
+        || Object.keys(amounts).length > 0;
+
+    // Older payments can lack a wallet history. A quote alone cannot establish what was paid.
+    const missingRental = paymentExpected && amounts.RENTAL_HOLD == null;
+    const missingDeposit = paymentExpected && amounts.DEPOSIT_HOLD == null
+        && (booking.depositPaise > 0 || booking.securityDeposit > 0 || amounts.DEPOSIT_RELEASE > 0 || amounts.DEPOSIT_DEDUCTION > 0);
+    const rental = missingRental ? null : amounts.RENTAL_HOLD || 0;
+    const deposit = missingDeposit ? null : amounts.DEPOSIT_HOLD || 0;
+    const paid = rental == null || deposit == null ? null : rental + deposit;
+    const fee = rental == null ? null : Math.min(booking.commissionPaise || 0, rental);
+    const rentalRefund = amounts.RENTAL_RELEASE || 0;
+    const depositRefund = amounts.DEPOSIT_RELEASE || 0;
+    const deducted = amounts.DEPOSIT_DEDUCTION || 0;
+    const settled = amounts.RENTAL_SETTLE || 0;
+    let finalCost = null;
+    let state = 'Awaiting payment';
+    if (paid == null) {
+        state = 'Payment records incomplete';
+    } else if (cancelled || booking.status === 'Completed') {
+        if (rental === settled + rentalRefund && deposit === depositRefund + deducted) {
+            finalCost = paid - rentalRefund - depositRefund;
+            state = 'Final';
+        } else {
+            state = 'Refund or settlement unresolved';
+        }
+    } else if (paymentExpected) {
+        state = 'Awaiting settlement';
+    }
+
+    return {
+        rentalChargePaise: rental == null ? null : rental - fee, feePaise: fee,
+        depositCollectedPaise: deposit, amountPaidPaise: paid, rentalRefundPaise: rentalRefund,
+        depositReturnedPaise: depositRefund, depositDeductedPaise: deducted, finalCostPaise: finalCost, state
+    };
+}
+
+async function addBookingCosts(bookings) {
+    const byBooking = new Map();
+    const entries = await WalletLedger.find({
+        booking: { $in: bookings.map(b => b._id) }, type: { $in: costEntryTypes }
+    }).select('booking user type balanceDeltaPaise lockedDeltaPaise').lean();
+    for (const booking of bookings) {
+        byBooking.set(String(booking._id), { renter: String(booking.renter?._id || booking.renter), amounts: {} });
+    }
+    for (const entry of entries) {
+        const { renter, amounts } = byBooking.get(String(entry.booking));
+        if (String(entry.user) !== renter) continue;
+        let value = entry.balanceDeltaPaise;
+        if (entry.type.endsWith('_HOLD')) value = -entry.balanceDeltaPaise;
+        if (entry.type === 'DEPOSIT_DEDUCTION' || entry.type === 'RENTAL_SETTLE') value = -entry.lockedDeltaPaise;
+        amounts[entry.type] = (amounts[entry.type] || 0) + value;
+    }
+    for (const booking of bookings) {
+        booking.costs = bookingCosts(booking, byBooking.get(String(booking._id)).amounts);
+    }
+}
+
 /**
  * GET /api/bookings/my
  * Get bookings for the authenticated renter
@@ -698,6 +764,7 @@ exports.getMyBookings = async (req, res) => {
         await applyLifecycleTransitions(bookingsDocs);
 
         const bookings = bookingsDocs.map(doc => scrubBookingPhones(doc, req.user._id, isPro));
+        await addBookingCosts(bookings);
 
         return res.status(200).json({
             success: true,
@@ -728,6 +795,7 @@ exports.getLenderBookings = async (req, res) => {
         await applyLifecycleTransitions(bookingsDocs);
 
         const bookings = bookingsDocs.map(doc => scrubBookingPhones(doc, req.user._id, isPro));
+        await addBookingCosts(bookings);
 
         return res.status(200).json({
             success: true,
@@ -773,6 +841,7 @@ exports.getBookingById = async (req, res) => {
         
         const isPro = await getIsPro(req.user._id);
         const booking = scrubBookingPhones(bookingDoc, req.user._id, isPro);
+        await addBookingCosts([booking]);
 
         return res.status(200).json({
             success: true,

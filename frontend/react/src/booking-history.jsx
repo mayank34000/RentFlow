@@ -30,6 +30,24 @@ function formatDate(dateString) {
     }
 }
 
+function formatCost(paise) {
+    return paise == null ? 'Unavailable' : '₹' + (paise / 100).toLocaleString('en-IN');
+}
+
+function costRows(costs) {
+    const rows = [
+        ['Rental charge', formatCost(costs.rentalChargePaise)],
+        ['Platform fee', formatCost(costs.feePaise)],
+        ['Deposit collected', formatCost(costs.depositCollectedPaise)],
+        ['Amount paid', formatCost(costs.amountPaidPaise)],
+        ['Deposit returned to wallet (recorded)', formatCost(costs.depositReturnedPaise)]
+    ];
+    if (costs.rentalRefundPaise) rows.push(['Rental payment refunded', formatCost(costs.rentalRefundPaise)]);
+    if (costs.depositDeductedPaise) rows.push(['Deposit deducted', formatCost(costs.depositDeductedPaise)]);
+    rows.push(['Final rental cost', costs.finalCostPaise == null ? costs.state : formatCost(costs.finalCostPaise)]);
+    return rows;
+}
+
 function getCategoryFallback(category) {
     const cat = (category || '').toLowerCase();
     if (cat.includes('elect') || cat.includes('gadget') || cat.includes('device') || cat.includes('camera')) return '/assets/electronics-clean.jpg';
@@ -81,19 +99,10 @@ function mapBookingToUI(booking) {
         startDate: booking.startDate,
         endDate: booking.endDate,
         duration: booking.totalDays,
-        rate: booking.pricePerDay,
-        subtotal: booking.subtotal,
-        deposit: booking.securityDeposit,
-        platformFee: (booking.platformFee && booking.platformFee > 0)
-            ? booking.platformFee
-            : Math.round((booking.subtotal || 0) * 0.02),
-        grandTotal: (() => {
-            const fee = (booking.platformFee && booking.platformFee > 0)
-                ? booking.platformFee
-                : Math.round((booking.subtotal || 0) * 0.02);
-            const expected = (booking.subtotal || 0) + fee + (booking.securityDeposit || 0);
-            return (booking.total && booking.total >= expected) ? booking.total : expected;
-        })(),
+        costs: booking.costs,
+        quotePaise: booking.status === 'Pending' ? Math.round(booking.total * 100)
+            : (booking.rentalPaise || Math.round((booking.subtotal || 0) * 100))
+            + (booking.depositPaise || Math.round((booking.securityDeposit || 0) * 100)),
         status: booking.status,
         paymentStatus: booking.paymentStatus || 'UNPAID',
         paymentDueAt: booking.paymentDueAt || null,
@@ -175,7 +184,7 @@ export default function BookingHistory() {
         const completedCount = bookings.reduce((c, b) => b.status === 'Completed' ? c + 1 : c, 0);
         const returnedCount  = bookings.reduce((c, b) => b.status === 'Returned'  ? c + 1 : c, 0);
         const pendingCount   = bookings.reduce((c, b) => b.status === 'Pending'   ? c + 1 : c, 0);
-        const totalSpent     = bookings.reduce((s, b) => !['Cancelled', 'Rejected', 'Expired'].includes(b.status) ? s + (b.grandTotal || 0) : s, 0);
+        const settledCost = bookings.reduce((sum, b) => sum + (b.costs.finalCostPaise ?? 0), 0);
 
         setStats({
             total:     bookings.length,
@@ -183,7 +192,7 @@ export default function BookingHistory() {
             completed: completedCount,
             returned:  returnedCount,
             pending:   pendingCount,
-            spent:     totalSpent
+            spent:     settledCost
         });
     }, []);
 
@@ -683,29 +692,9 @@ export default function BookingHistory() {
                 }
             };
 
-            row(`Base Rate (${toRs(`₹${booking.rate.toLocaleString('en-IN')}`)}/day) x ${booking.duration} days`,
-                toRs(`₹${booking.subtotal.toLocaleString('en-IN')}`));
-            row('Security Deposit (Refundable)', toRs(`₹${booking.deposit.toLocaleString('en-IN')}`));
-            const feeVal = (booking.platformFee && booking.platformFee > 0)
-                ? booking.platformFee
-                : Math.round((booking.subtotal || 0) * 0.02);
-            row('Platform Service Fee (2%)', toRs(`₹${feeVal.toLocaleString('en-IN')}`), false, [55, 65, 81]);
-
-            doc.setDrawColor(209, 213, 219);
-            doc.setLineWidth(0.5);
-            doc.line(lm, y, rm, y);
-            y += 6;
-
-            doc.setFont('helvetica', 'bold');
-            doc.setFontSize(12);
-            doc.setTextColor(17, 24, 39);
-            doc.text('Grand Total', lm, y);
-            doc.setTextColor(58, 91, 217);
-            const expectedTotal = (booking.subtotal || 0) + feeVal + (booking.deposit || 0);
-            const finalPdfTotal = (booking.grandTotal && booking.grandTotal >= expectedTotal)
-                ? booking.grandTotal
-                : expectedTotal;
-            doc.text(toRs(`₹${finalPdfTotal.toLocaleString('en-IN')}`), rm, y, { align: 'right' });
+            for (const [label, value] of costRows(booking.costs)) {
+                row(label, toRs(value), label === 'Final rental cost');
+            }
             y += 16;
 
             doc.setDrawColor(229, 231, 235);
@@ -826,8 +815,8 @@ export default function BookingHistory() {
                                     <div className="stat-value" style={{ color: '#a855f7' }}>{stats.returned}</div>
                                 </div>
                                 <div className="stat-card">
-                                    <div className="stat-title">Total Spent</div>
-                                    <div className="stat-value">₹{stats.spent.toLocaleString('en-IN')}</div>
+                                    <div className="stat-title">Finalized rental costs</div>
+                                    <div className="stat-value">{formatCost(stats.spent)}</div>
                                 </div>
                             </>
                         ) : (
@@ -962,13 +951,6 @@ export default function BookingHistory() {
                                                         📦 Item Returned · Awaiting lender inspection & deposit release
                                                     </div>
                                                 )}
-                                                {item.status === 'Completed' && (
-                                                    <div className="order-meta" style={{ color: '#10b981', fontWeight: 600 }}>
-                                                        {viewMode === 'borrowing'
-                                                            ? `✅ Rental Ended · Security deposit (₹${(item.deposit || 0).toLocaleString('en-IN')}) refunded to wallet`
-                                                            : `✅ Rental Completed · Earnings credited to wallet`}
-                                                    </div>
-                                                )}
                                                 {item.status === 'Overdue' && (
                                                     <div className="order-meta" style={{ color: '#ef4444', fontWeight: 600 }}>
                                                         ⚠️ Rental is Overdue
@@ -993,7 +975,15 @@ export default function BookingHistory() {
                                         </div>
 
                                         <div className="order-actions" style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end' }}>
-                                            <div className="order-price">₹{item.grandTotal.toLocaleString('en-IN')}</div>
+                                            <div className="order-price">
+                                                {item.costs.finalCostPaise == null
+                                                    ? `Amount paid · ${formatCost(item.costs.amountPaidPaise)}`
+                                                    : `Final rental cost · ${formatCost(item.costs.finalCostPaise)}`}
+                                            </div>
+                                            {item.costs.state === 'Awaiting payment' && (
+                                                <div className="order-meta">Quoted total · {formatCost(item.quotePaise)}</div>
+                                            )}
+                                            {item.costs.finalCostPaise == null && <div className="order-meta">{item.costs.state}</div>}
                                             
                                             {!['Cancelled', 'Rejected'].includes(item.status) && (
                                                 <button
@@ -1031,7 +1021,7 @@ export default function BookingHistory() {
                                                                 return next;
                                                             })}
                                                         >
-                                                            💳 Pay Now · ₹{item.grandTotal.toLocaleString('en-IN')}
+                                                            💳 Pay Now · {formatCost(item.quotePaise)}
                                                         </button>
                                                     )}
                                                     {['Pending', 'Approved'].includes(item.status) && (
@@ -1185,39 +1175,12 @@ export default function BookingHistory() {
                             </div>
 
                             <div className="receipt-breakdown">
-                                <div className="receipt-row">
-                                    <span>
-                                        Base Rate (<span id="receipt-rate">₹{receiptModal.booking.rate.toLocaleString('en-IN')}</span>/day)
-                                        {' '}× <span id="receipt-duration">{receiptModal.booking.duration}</span> days
-                                    </span>
-                                    <span id="receipt-subtotal">₹{receiptModal.booking.subtotal.toLocaleString('en-IN')}</span>
-                                </div>
-                                <div className="receipt-row">
-                                    <span>Security Deposit (Refundable)</span>
-                                    <span id="receipt-deposit">₹{receiptModal.booking.deposit.toLocaleString('en-IN')}</span>
-                                </div>
-                                <div className="receipt-row">
-                                    <span>Platform Service Fee (2%)</span>
-                                    <span id="receipt-platform-fee">₹{(() => {
-                                        const fee = (receiptModal.booking.platformFee && receiptModal.booking.platformFee > 0)
-                                            ? receiptModal.booking.platformFee
-                                            : Math.round((receiptModal.booking.subtotal || 0) * 0.02);
-                                        return fee.toLocaleString('en-IN');
-                                    })()}</span>
-                                </div>
-                                <div className="receipt-row total-row">
-                                    <span>Grand Total</span>
-                                    <span id="receipt-total">₹{(() => {
-                                        const fee = (receiptModal.booking.platformFee && receiptModal.booking.platformFee > 0)
-                                            ? receiptModal.booking.platformFee
-                                            : Math.round((receiptModal.booking.subtotal || 0) * 0.02);
-                                        const expected = (receiptModal.booking.subtotal || 0) + fee + (receiptModal.booking.deposit || 0);
-                                        const total = (receiptModal.booking.grandTotal && receiptModal.booking.grandTotal >= expected)
-                                            ? receiptModal.booking.grandTotal
-                                            : expected;
-                                        return total.toLocaleString('en-IN');
-                                    })()}</span>
-                                </div>
+                                {costRows(receiptModal.booking.costs).map(([label, value]) => (
+                                    <div key={label} className={label === 'Final rental cost' ? 'receipt-row total-row' : 'receipt-row'}>
+                                        <span>{label}</span>
+                                        <span>{value}</span>
+                                    </div>
+                                ))}
                             </div>
                         </div>
                     )}
