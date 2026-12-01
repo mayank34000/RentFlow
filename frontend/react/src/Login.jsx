@@ -100,7 +100,7 @@ const formatTimer = (seconds) => {
 
 const Login = () => {
     const navigate = useNavigate();
-    const paymentBookingId = useLocation().state?.paymentBookingId;
+    const { paymentBookingId, receiptBookingId } = useLocation().state || {};
 
     /*
      * Which screen is showing:
@@ -227,6 +227,8 @@ const Login = () => {
 
         if (typeof paymentBookingId === 'string' && /^[a-f0-9]{24}$/i.test(paymentBookingId)) {
             navigate(`/booking-history?pay=${paymentBookingId}`, { replace: true });
+        } else if (typeof receiptBookingId === 'string' && /^[a-f0-9]{24}$/i.test(receiptBookingId)) {
+            navigate(`/booking-history?receipt=${receiptBookingId}`, { replace: true });
         } else {
             navigate(user?.role === 'admin' ? '/admin-dashboard' : '/');
         }

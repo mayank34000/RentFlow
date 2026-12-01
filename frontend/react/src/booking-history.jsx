@@ -262,7 +262,7 @@ export default function BookingHistory() {
     const [countdowns, setCountdowns] = useState({});
 
     // ── Receipt modal state ───────────────────────────────────────────────────
-    const [receiptModal, setReceiptModal] = useState({ show: false, booking: null });
+    const [cardReceipt, setReceiptModal] = useState({ show: false, booking: null });
     const [exportingHistory, setExportingHistory] = useState(false);
     const [historyNotice, setHistoryNotice] = useState('');
     const [pdfGenerating, setPdfGenerating] = useState(false);
@@ -283,6 +283,43 @@ export default function BookingHistory() {
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
     const paymentId = searchParams.get('pay')?.toLowerCase() ?? null;
+    const receiptId = paymentId === null ? searchParams.get('receipt') : null;
+    const [linkedReceipt, setLinkedReceipt] = useState(null);
+    const receiptModal = receiptId === null ? cardReceipt : {
+        show: true,
+        ...(linkedReceipt?.id === receiptId ? linkedReceipt : { message: 'Loading receipt…' })
+    };
+
+    function closeReceipt() {
+        setReceiptModal({ show: false, booking: null });
+        if (receiptId !== null) {
+            const next = new URLSearchParams(searchParams);
+            next.delete('receipt');
+            setSearchParams(next, { replace: true });
+        }
+    }
+
+    useEffect(() => {
+        if (receiptId === null || !isLoggedIn) return;
+        let selected = true;
+        setLinkedReceipt(null);
+        async function loadReceipt() {
+            try {
+                if (!/^[a-f0-9]{24}$/i.test(receiptId)) throw new Error('Invalid receipt link.');
+                const { data } = await apiRequest(`/api/bookings/${receiptId}/receipt`);
+                if (selected) setLinkedReceipt({ id: receiptId, booking: mapBookingToUI(data.data) });
+            } catch (err) {
+                if (!selected) return;
+                if (err.status === 401) {
+                    navigate('/login', { replace: true, state: { receiptBookingId: receiptId } });
+                } else {
+                    setLinkedReceipt({ id: receiptId, message: err.message || 'Could not load the receipt.' });
+                }
+            }
+        }
+        loadReceipt();
+        return () => { selected = false; };
+    }, [receiptId, isLoggedIn, navigate]);
     const [openingChatId, setOpeningChatId] = useState(null);
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -366,14 +403,14 @@ export default function BookingHistory() {
                 localStorage.removeItem('token');
                 localStorage.removeItem('user');
                 setIsLoggedIn(false);
-                navigate('/login', { replace: true, state: { paymentBookingId: paymentId } });
+                navigate('/login', { replace: true, state: { paymentBookingId: paymentId, receiptBookingId: receiptId } });
                 return;
             }
-            if (paymentId === null) loadData('borrowing');
+            if (paymentId === null && receiptId === null) loadData('borrowing');
         } else {
-            navigate('/login', { replace: true, state: { paymentBookingId: paymentId } });
+            navigate('/login', { replace: true, state: { paymentBookingId: paymentId, receiptBookingId: receiptId } });
         }
-    }, [loadData, navigate, paymentId]);
+    }, [loadData, navigate, paymentId, receiptId]);
 
     // Existing hook 2: Re-compute displayed orders when filter changes
     useEffect(() => {
@@ -786,7 +823,8 @@ export default function BookingHistory() {
             doc.text(`Lender: ${booking.lenderName}`, lm + 8, y + 16);
             doc.text(`${formatDate(booking.startDate)} to ${formatDate(booking.endDate)}`, lm + 8, y + 22);
 
-            y += 36;
+            doc.text(`Booking ID: ${booking.id}`, lm + 8, y + 34);
+            y += 46;
 
             // Section title
             doc.setFont('helvetica', 'bold');
@@ -836,7 +874,7 @@ export default function BookingHistory() {
             doc.text('Payments secured by Razorpay  •  © 2026 RentFlow. All rights reserved.', W / 2, y, { align: 'center' });
 
             const fileNameSlug = booking.itemTitle.replace(/[^a-z0-9]/gi, '_').toLowerCase();
-            doc.save(`rentflow_receipt_${fileNameSlug}.pdf`);
+            doc.save(`rentflow_receipt_${fileNameSlug}_${booking.id}.pdf`);
 
         } catch (err) {
             console.error('PDF generation error:', err);
@@ -1228,12 +1266,14 @@ export default function BookingHistory() {
                                                 </>
                                             )}
 
-                                            <button
-                                                className="btn-receipt"
-                                                onClick={() => setReceiptModal({ show: true, booking: item })}
-                                            >
-                                                View Receipt
-                                            </button>
+                                            {viewMode === 'borrowing' && item.status === 'Completed' &&
+                                                (item.fundsState === 'SETTLED' || item.costs.finalCostPaise != null) ? (
+                                                <Link className="btn-receipt" to={`/booking-history?receipt=${item.id}`}>Download receipt</Link>
+                                            ) : (
+                                                <button className="btn-receipt" onClick={() => setReceiptModal({ show: true, booking: item })}>
+                                                    View Receipt
+                                                </button>
+                                            )}
                                         </div>
                                     </div>
                                 );
@@ -1280,15 +1320,16 @@ export default function BookingHistory() {
             <div
                 className={`modal-backdrop${receiptModal.show ? ' show' : ''}`}
                 id="receipt-modal"
-                onClick={e => { if (e.target.id === 'receipt-modal') setReceiptModal(m => ({ ...m, show: false })); }}
+                onClick={e => { if (e.target.id === 'receipt-modal') closeReceipt(); }}
             >
                 <div className="modal-card">
-                    <button className="modal-close" onClick={() => setReceiptModal(m => ({ ...m, show: false }))}>
+                    <button className="modal-close" onClick={closeReceipt}>
                         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                             <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
                         </svg>
                     </button>
 
+                    {receiptModal.message && <p role="status">{receiptModal.message}</p>}
                     {receiptModal.booking && (
                         <div id="receipt-content">
                             <h3 className="modal-title">Rental Receipt</h3>
@@ -1316,14 +1357,14 @@ export default function BookingHistory() {
                         </div>
                     )}
 
-                    <button
+                    {receiptModal.booking && <button
                         className="btn-primary-full"
                         id="btn-download-receipt"
                         onClick={downloadInvoice}
                         disabled={pdfGenerating}
                     >
-                        {pdfGenerating ? 'Generating PDF...' : 'Download Invoice'}
-                    </button>
+                        {pdfGenerating ? 'Generating PDF...' : 'Download receipt PDF'}
+                    </button>}
                 </div>
             </div>
 

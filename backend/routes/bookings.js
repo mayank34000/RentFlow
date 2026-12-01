@@ -22,6 +22,7 @@ router.get('/lender', authenticateToken, bookingController.getLenderBookings);
 router.post('/', authenticateToken, bookingController.createBooking);
 
 // GET /api/bookings/:id
+router.get('/:id/receipt', authenticateToken, bookingController.getSettledReceipt);
 router.get('/:id', authenticateToken, bookingController.getBookingById);
 
 // DELETE /api/bookings/:id (cancel alias)

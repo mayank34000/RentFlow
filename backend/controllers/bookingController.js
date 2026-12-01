@@ -747,6 +747,27 @@ async function addBookingCosts(bookings) {
     }
 }
 
+// Receipt links can be reopened without running the booking lifecycle or moving funds.
+exports.getSettledReceipt = async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (!mongoose.isValidObjectId(req.params.id)) {
+        return res.status(400).json({ message: 'Invalid receipt link.' });
+    }
+    try {
+        const booking = await Booking.findOne({ _id: req.params.id, renter: req.user._id })
+            .populate('listing', 'title').populate('lender', 'name').lean();
+        if (!booking) return res.status(404).json({ message: 'This receipt is unavailable for this account.' });
+        if (booking.status !== 'Completed' || booking.fundsState !== 'SETTLED') {
+            return res.status(409).json({ message: 'A final receipt is available after the rental is completed and settled.' });
+        }
+        await addBookingCosts([booking]);
+        const { _id, listing, lender, startDate, endDate, costs } = booking;
+        return res.json({ success: true, data: { _id, listing, lender, startDate, endDate, costs } });
+    } catch {
+        return res.status(500).json({ message: 'Could not load the receipt. Please try again.' });
+    }
+};
+
 /**
  * GET /api/bookings/my
  * Get bookings for the authenticated renter
