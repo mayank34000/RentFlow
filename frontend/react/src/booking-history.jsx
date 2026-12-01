@@ -48,6 +48,114 @@ function costRows(costs) {
     return rows;
 }
 
+function createRentalPdf(orientation) {
+    const Pdf = window.jspdf?.jsPDF || window.jsPDF || window.jspdf;
+    if (!Pdf) throw new Error('The PDF library could not load. Refresh the page and try again.');
+    return new Pdf({ unit: 'mm', format: 'a4', orientation });
+}
+
+function saveBookingHistory(bookings) {
+    const now = new Date();
+    const closed = ['Completed', 'Cancelled', 'Rejected', 'Expired', 'Returned'];
+    const past = bookings.filter(b => closed.includes(b.status) || new Date(b.endDate) <= now);
+    if (!past.length) return false;
+
+    const doc = createRentalPdf('landscape');
+    const left = 14;
+    const right = 283;
+    const bottom = 194;
+    const money = paise => formatCost(paise).replace('₹', 'Rs. ');
+    const totals = { amountPaidPaise: 0, depositReturnedPaise: 0, finalCostPaise: 0 };
+    let incomplete = 0;
+    let y;
+
+    function pageHeader() {
+        doc.setFillColor(26, 26, 46);
+        doc.rect(0, 0, 297, 24, 'F');
+        doc.setFont('helvetica', 'bold');
+        doc.setTextColor(255);
+        doc.setFontSize(16);
+        doc.text('RentFlow', left, 15);
+        doc.text('Booking history', right, 15, { align: 'right' });
+        doc.setTextColor(55, 65, 81);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+        doc.text(`${past.length} past bookings   |   Generated ${formatDate(now.toISOString())}`, left, 33);
+        doc.text(`Page ${doc.getNumberOfPages()}`, right, 33, { align: 'right' });
+        doc.setFillColor(238, 241, 250);
+        doc.rect(left - 2, 38, right - left + 4, 10, 'F');
+        doc.setFont('helvetica', 'bold');
+        doc.text('Item / booking ID', left, 44.5);
+        doc.text('Rental dates', 95, 44.5);
+        doc.text('Status', 147, 44.5);
+        doc.text('Amount paid', 197, 44.5, { align: 'right' });
+        doc.text('Deposit returned', 237, 44.5, { align: 'right' });
+        doc.text('Final rental cost', right, 44.5, { align: 'right' });
+        y = 55;
+    }
+
+    function fitRow(height) {
+        if (y + height > bottom) {
+            doc.addPage();
+            pageHeader();
+        }
+    }
+
+    pageHeader();
+    for (const booking of past) {
+        const { costs } = booking;
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+        const title = doc.splitTextToSize(booking.itemTitle.replace(/\s+/g, ' ').trim(), 76);
+        const dates = [booking.startDate, booking.endDate].map(date => formatDate(date) || 'Unavailable');
+        const final = costs.finalCostPaise == null ? costs.state : money(costs.finalCostPaise);
+        const finalLines = doc.splitTextToSize(final, 40);
+        const height = 5 * Math.max(title.length + 1, dates.length, finalLines.length) + 6;
+        fitRow(height);
+        doc.setFont('helvetica', 'normal');
+        doc.setTextColor(31, 41, 55);
+        if (/[^\u0020-\u00ff]/u.test(booking.itemTitle)) {
+            // The built-in PDF font lacks many scripts. Let the browser draw these item names.
+            const canvas = document.createElement('canvas');
+            canvas.width = 912;
+            canvas.height = title.length * 60;
+            const ctx = canvas.getContext('2d');
+            ctx.font = '38px sans-serif';
+            ctx.fillStyle = '#1f2937';
+            title.forEach((line, index) => ctx.fillText(line, 0, 40 + index * 60, canvas.width));
+            doc.addImage(canvas.toDataURL('image/png'), 'PNG', left, y - 3.3, 76, title.length * 5);
+        } else {
+            doc.text(title, left, y);
+        }
+        doc.setFontSize(8);
+        doc.text(booking.id, left, y + 5 * title.length);
+        doc.setFontSize(9);
+        doc.text(dates, 95, y);
+        doc.text(booking.status, 147, y);
+        doc.text(money(costs.amountPaidPaise), 197, y, { align: 'right' });
+        doc.text(money(costs.depositReturnedPaise), 237, y, { align: 'right' });
+        doc.text(finalLines, right, y, { align: 'right' });
+        if (Object.keys(totals).some(key => costs[key] == null)) incomplete++;
+        for (const key of Object.keys(totals)) totals[key] += costs[key] ?? 0;
+        y += height;
+        doc.setDrawColor(221, 226, 235);
+        doc.line(left, y - 5, right, y - 5);
+    }
+
+    fitRow(incomplete ? 15 : 7);
+    doc.setFont('helvetica', 'bold');
+    doc.text('Recorded totals', left, y);
+    doc.text(money(totals.amountPaidPaise), 197, y, { align: 'right' });
+    doc.text(money(totals.depositReturnedPaise), 237, y, { align: 'right' });
+    doc.text(money(totals.finalCostPaise), right, y, { align: 'right' });
+    if (incomplete) {
+        doc.setFont('helvetica', 'normal');
+        doc.text(`Unknown amounts are excluded from their column totals (${incomplete} affected booking${incomplete === 1 ? '' : 's'}).`, left, y + 7);
+    }
+    doc.save('rentflow_booking_history.pdf');
+    return true;
+}
+
 function getCategoryFallback(category) {
     const cat = (category || '').toLowerCase();
     if (cat.includes('elect') || cat.includes('gadget') || cat.includes('device') || cat.includes('camera')) return '/assets/electronics-clean.jpg';
@@ -155,6 +263,8 @@ export default function BookingHistory() {
 
     // ── Receipt modal state ───────────────────────────────────────────────────
     const [receiptModal, setReceiptModal] = useState({ show: false, booking: null });
+    const [exportingHistory, setExportingHistory] = useState(false);
+    const [historyNotice, setHistoryNotice] = useState('');
     const [pdfGenerating, setPdfGenerating] = useState(false);
 
     // ── Return modal state ────────────────────────────────────────────────────
@@ -596,6 +706,23 @@ export default function BookingHistory() {
 
     // ── PDF Invoice ───────────────────────────────────────────────────────────
 
+    const downloadHistory = async () => {
+        setExportingHistory(true);
+        setHistoryNotice('');
+        try {
+            // This endpoint returns every booking for the signed-in renter, including closed requests.
+            const { data } = await apiRequest('/api/bookings/my');
+            if (!Array.isArray(data?.data)) throw new Error('Could not read your booking history.');
+            if (!saveBookingHistory(data.data.map(mapBookingToUI))) {
+                setHistoryNotice('No past bookings to download yet.');
+            }
+        } catch (err) {
+            setHistoryNotice(err.message || 'Could not download your booking history. Please try again.');
+        } finally {
+            setExportingHistory(false);
+        }
+    };
+
     const downloadInvoice = () => {
         if (!receiptModal.booking) return;
         const booking = receiptModal.booking;
@@ -608,10 +735,7 @@ export default function BookingHistory() {
 
             const toRs = (val) => String(val).replace(/₹/g, 'Rs. ').trim();
 
-            const jsPDFLib = (window.jspdf && window.jspdf.jsPDF) || window.jsPDF || window.jspdf;
-            if (!jsPDFLib) throw new Error('jsPDF not loaded');
-
-            const doc = new jsPDFLib({ unit: 'mm', format: 'a4', orientation: 'portrait' });
+            const doc = createRentalPdf('portrait');
             const W = 210; const lm = 18; const rm = W - 18;
             let y = 18;
 
@@ -768,7 +892,14 @@ export default function BookingHistory() {
                             <h1 className="page-title">My Rentals</h1>
                             <p className="page-subtitle">Track and manage your rental requests and listed items.</p>
                         </div>
+                        {isLoggedIn && viewMode === 'borrowing' && (
+                            <button type="button" className="btn-primary" onClick={downloadHistory} disabled={exportingHistory}>
+                                {exportingHistory ? 'Preparing PDF…' : 'Download booking history'}
+                            </button>
+                        )}
                     </div>
+
+                    {viewMode === 'borrowing' && historyNotice && <p role="status">{historyNotice}</p>}
 
                     {/* Mode Toggle: Borrowing vs Lending */}
                     <div style={{ display: 'flex', gap: 12, marginBottom: 24 }}>
