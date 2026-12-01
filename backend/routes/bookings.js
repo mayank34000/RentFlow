@@ -32,6 +32,7 @@ router.patch('/:id/cancel', authenticateToken, bookingController.cancelBooking);
 
 // PATCH /api/bookings/:id/approve
 router.patch('/:id/approve', authenticateToken, bookingController.approveBooking);
+router.post('/:id/approval-email/retry', authenticateToken, bookingController.retryApprovalEmail);
 
 // PATCH /api/bookings/:id/reject
 router.patch('/:id/reject', authenticateToken, bookingController.rejectBooking);

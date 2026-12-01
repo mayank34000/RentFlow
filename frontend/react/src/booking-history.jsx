@@ -97,6 +97,7 @@ function mapBookingToUI(booking) {
         status: booking.status,
         paymentStatus: booking.paymentStatus || 'UNPAID',
         paymentDueAt: booking.paymentDueAt || null,
+        approvalEmailRetryAt: booking.approvalEmailRetryAt,
         rentalPaise: booking.rentalPaise || 0,
         depositPaise: booking.depositPaise || 0,
         fundsState: booking.fundsState || 'NONE',
@@ -360,13 +361,29 @@ export default function BookingHistory() {
         try {
             const { data } = await apiRequest(`/api/bookings/${bookingId}/approve`, { method: 'PATCH' });
             if (data?.success) {
-                setActionMessage('Booking approved successfully. Conflicting pending requests were auto-rejected.');
-                loadData(viewMode);
+                await loadData(viewMode);
+                setActionMessage(data.approvalEmail === 'sent'
+                    ? 'Booking approved. The payment link was emailed to the renter.'
+                    : 'Booking approved. Email delivery was not confirmed.');
             } else {
                 setActionError(prev => ({ ...prev, [bookingId]: data?.message || 'Failed to approve.' }));
             }
         } catch (err) {
             setActionError(prev => ({ ...prev, [bookingId]: err.message || 'Error approving booking.' }));
+        } finally {
+            setActionLoading(prev => ({ ...prev, [bookingId]: false }));
+        }
+    };
+
+    const retryApprovalEmail = async (bookingId) => {
+        setActionLoading(prev => ({ ...prev, [bookingId]: true }));
+        setActionError(prev => ({ ...prev, [bookingId]: '' }));
+        try {
+            await apiRequest(`/api/bookings/${bookingId}/approval-email/retry`, { method: 'POST' });
+            await loadData(viewMode);
+            setActionMessage('Approval email sent to the renter.');
+        } catch (err) {
+            setActionError(prev => ({ ...prev, [bookingId]: err.message }));
         } finally {
             setActionLoading(prev => ({ ...prev, [bookingId]: false }));
         }
@@ -1066,6 +1083,14 @@ export default function BookingHistory() {
                                                         <div style={{ fontSize: '0.85rem', color: item.paymentStatus === 'PAID' ? '#10b981' : '#f59e0b', fontWeight: 500, textAlign: 'right' }}>
                                                             {item.paymentStatus === 'PAID' ? '✅ Paid · Ready for handover' : '⏳ Awaiting renter payment'}
                                                         </div>
+                                                    )}
+                                                    {item.status === 'Approved' && item.paymentStatus === 'AWAITING_PAYMENT' &&
+                                                        item.approvalEmailRetryAt && new Date(item.approvalEmailRetryAt) <= Date.now() &&
+                                                        new Date(item.paymentDueAt) > Date.now() && (
+                                                        <button type="button" className="btn-receipt"
+                                                            disabled={actionLoading[item.id]} onClick={() => retryApprovalEmail(item.id)}>
+                                                            Retry approval email
+                                                        </button>
                                                     )}
                                                     {item.status === 'Returned' && (
                                                         <div style={{ display: 'flex', gap: 6 }}>

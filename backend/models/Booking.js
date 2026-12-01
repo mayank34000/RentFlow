@@ -127,6 +127,9 @@ const bookingSchema = new mongoose.Schema(
             default: null,
         },
 
+        approvalEmailRetryAt: { type: Date, default: null },
+        approvalEmailSentAt: { type: Date, default: null },
+
         // ── Status Machine ────────────────────────────────────────────────────
         // Allowed transitions (enforced by the controller, not here):
         //   Pending  → Approved  (lender approves)

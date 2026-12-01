@@ -19,6 +19,7 @@ const transporter = {
                 headers: {
                     Authorization: `Bearer ${apiKey}`,
                     'Content-Type': 'application/json',
+                    ...(message.idempotencyKey && { 'Idempotency-Key': message.idempotencyKey }),
                 },
                 body: JSON.stringify({
                     from,
@@ -569,7 +570,40 @@ This is an automated message. Please do not reply to this email.
     });
 };
 
+async function sendBookingApprovalEmail(booking) {
+    const configured = process.env.FRONTEND_URL || process.env.CORS_ORIGIN?.split(',')[0]
+        || (process.env.NODE_ENV !== 'production' ? 'http://localhost:5173' : '');
+    const origin = new URL(configured.trim());
+    if (!['http:', 'https:'].includes(origin.protocol)) throw new Error('Invalid frontend URL.');
+    const link = new URL('/booking-history', origin.origin);
+    link.searchParams.set('pay', booking.id);
+
+    const dates = new Intl.DateTimeFormat('en-IN', {
+        timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'medium'
+    });
+    const title = booking.listing?.title || 'Rental item';
+    const amount = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' })
+        .format((booking.rentalPaise + booking.depositPaise) / 100);
+    const summary = [
+        `Your lender approved your booking for ${title}.`,
+        `Rental: ${dates.format(booking.startDate)} to ${dates.format(booking.endDate)} (IST).`,
+        `Amount due: ${amount}, including the refundable deposit.`,
+        `Pay by ${dates.format(booking.paymentDueAt)} (IST).`
+    ];
+    // Escape item titles before inserting them in the HTML version.
+    const paragraphs = summary.map(line => '<p>' + line.replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</p>').join('');
+    return transporter.sendMail({
+        to: booking.renter.email,
+        subject: 'Your RentFlow booking is approved',
+        text: [...summary, `Review and pay: ${link.href}`].join('\n\n'),
+        html: paragraphs + `<p><a href="${link.href}">Review and pay</a></p>`,
+        idempotencyKey: `booking-approval/${booking.id}`
+    });
+}
+
 module.exports = {
+    sendBookingApprovalEmail,
     sendOtpEmail,
     sendForgotPasswordOtpEmail,
 };
