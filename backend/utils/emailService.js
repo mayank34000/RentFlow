@@ -9,7 +9,7 @@ const transporter = {
         const from = (process.env.MAIL_FROM || '').trim();
 
         if (!apiKey || !from) {
-            throw new Error('Email configuration missing: RESEND_API_KEY and MAIL_FROM are required.');
+            throw Object.assign(new Error('Email configuration missing: RESEND_API_KEY and MAIL_FROM are required.'), { definitelyNotSent: true });
         }
 
         let response;
@@ -570,13 +570,18 @@ This is an automated message. Please do not reply to this email.
     });
 };
 
-async function sendBookingApprovalEmail(booking) {
+function bookingLink(param, id) {
     const configured = process.env.FRONTEND_URL || process.env.CORS_ORIGIN?.split(',')[0]
         || (process.env.NODE_ENV !== 'production' ? 'http://localhost:5173' : '');
     const origin = new URL(configured.trim());
     if (!['http:', 'https:'].includes(origin.protocol)) throw new Error('Invalid frontend URL.');
     const link = new URL('/booking-history', origin.origin);
-    link.searchParams.set('pay', booking.id);
+    link.searchParams.set(param, id);
+    return link;
+}
+
+async function sendBookingApprovalEmail(booking) {
+    const link = bookingLink('pay', booking.id);
 
     const dates = new Intl.DateTimeFormat('en-IN', {
         timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'medium'
@@ -604,6 +609,8 @@ async function sendBookingApprovalEmail(booking) {
 
 module.exports = {
     sendBookingApprovalEmail,
+    bookingLink,
+    sendReceiptEmail: message => transporter.sendMail(message),
     sendOtpEmail,
     sendForgotPasswordOtpEmail,
 };

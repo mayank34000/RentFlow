@@ -128,6 +128,12 @@ const bookingSchema = new mongoose.Schema(
         },
 
         approvalEmailRetryAt: { type: Date, default: null },
+        receiptEmailRetryAt: { type: Date, default: null },
+        receiptEmailSentAt: { type: Date, default: null },
+        // Save the exact message for retries with the same provider idempotency key.
+        receiptEmailMessage: { type: mongoose.Schema.Types.Mixed, select: false },
+        receiptEmailFirstAttemptAt: { type: Date, select: false },
+
         approvalEmailSentAt: { type: Date, default: null },
 
         // ── Status Machine ────────────────────────────────────────────────────
@@ -215,6 +221,8 @@ const bookingSchema = new mongoose.Schema(
 // ── Indexes ───────────────────────────────────────────────────────────────────
 
 // Fast lookup: "show me all bookings made by this renter, newest first"
+bookingSchema.index({ receiptEmailRetryAt: 1 }, { partialFilterExpression: { receiptEmailRetryAt: { $type: 'date' } } });
+
 bookingSchema.index({ renter: 1, createdAt: -1 });
 
 // Fast lookup: "show me all bookings on my listings, filtered by status"

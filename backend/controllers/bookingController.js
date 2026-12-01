@@ -9,8 +9,7 @@ const WalletLedger = require('../models/WalletLedger');
 const TopupOrder = require('../models/TopupOrder');
 const { getOrCreateWallet, getRazorpayClient } = require('./walletController');
 const { validatePaymentVerification } = require('razorpay/dist/utils/razorpay-utils');
-const { sendMail } = require('../utils/sendMail');
-const { sendBookingApprovalEmail } = require('../utils/emailService');
+const { sendBookingApprovalEmail, bookingLink, sendReceiptEmail } = require('../utils/emailService');
 const { buildReceipt } = require('../utils/receiptEmail');
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -128,107 +127,142 @@ async function settleBookingFunds(bookingDoc) {
     // 1. Refund Security Deposit to Renter's available wallet balance
     if (depositPaise > 0) {
         const depositReleaseKey = `DEPOSIT_RELEASE:${bookingDoc._id}`;
-        try {
-            const freshRenter = await Wallet.findById(renterWallet._id);
-            await WalletLedger.create({
-                wallet: renterWallet._id,
-                user: renterId,
-                type: 'DEPOSIT_RELEASE',
-                balanceDeltaPaise: depositPaise,
-                lockedDeltaPaise: -depositPaise,
-                balanceAfterPaise: freshRenter.balancePaise + depositPaise,
-                lockedAfterPaise: Math.max(0, freshRenter.lockedPaise - depositPaise),
-                booking: bookingDoc._id,
-                idempotencyKey: depositReleaseKey,
-                note: `Security deposit refund for booking ${bookingDoc._id}`
-            });
-            await Wallet.findByIdAndUpdate(renterWallet._id, {
-                $inc: { balancePaise: depositPaise, lockedPaise: -depositPaise }
-            });
-        } catch (err) {
-            if (err.code !== 11000) console.error('[Settlement] Deposit release error:', err.message);
-        }
+        const freshRenter = await Wallet.findById(renterWallet._id);
+        await WalletLedger.create({
+            wallet: renterWallet._id,
+            user: renterId,
+            type: 'DEPOSIT_RELEASE',
+            balanceDeltaPaise: depositPaise,
+            lockedDeltaPaise: -depositPaise,
+            balanceAfterPaise: freshRenter.balancePaise + depositPaise,
+            lockedAfterPaise: Math.max(0, freshRenter.lockedPaise - depositPaise),
+            booking: bookingDoc._id,
+            idempotencyKey: depositReleaseKey,
+            note: `Security deposit refund for booking ${bookingDoc._id}`
+        });
+        await Wallet.findByIdAndUpdate(renterWallet._id, {
+            $inc: { balancePaise: depositPaise, lockedPaise: -depositPaise }
+        }).orFail();
     }
 
     // 2. Clear remaining locked rental fee from Renter's escrow
     if (rentalPaise > 0) {
         const rentalSettleKey = `RENTAL_SETTLE:${bookingDoc._id}`;
-        try {
-            const freshRenter = await Wallet.findById(renterWallet._id);
-            await WalletLedger.create({
-                wallet: renterWallet._id,
-                user: renterId,
-                type: 'RENTAL_SETTLE',
-                balanceDeltaPaise: 0,
-                lockedDeltaPaise: -rentalPaise,
-                balanceAfterPaise: freshRenter.balancePaise,
-                lockedAfterPaise: Math.max(0, freshRenter.lockedPaise - rentalPaise),
-                booking: bookingDoc._id,
-                idempotencyKey: rentalSettleKey,
-                note: `Rental escrow release for booking ${bookingDoc._id}`
-            });
-            await Wallet.findByIdAndUpdate(renterWallet._id, {
-                $inc: { lockedPaise: -rentalPaise }
-            });
-        } catch (err) {
-            if (err.code !== 11000) console.error('[Settlement] Rental settle error:', err.message);
-        }
+        const freshRenter = await Wallet.findById(renterWallet._id);
+        await WalletLedger.create({
+            wallet: renterWallet._id,
+            user: renterId,
+            type: 'RENTAL_SETTLE',
+            balanceDeltaPaise: 0,
+            lockedDeltaPaise: -rentalPaise,
+            balanceAfterPaise: freshRenter.balancePaise,
+            lockedAfterPaise: Math.max(0, freshRenter.lockedPaise - rentalPaise),
+            booking: bookingDoc._id,
+            idempotencyKey: rentalSettleKey,
+            note: `Rental escrow release for booking ${bookingDoc._id}`
+        });
+        await Wallet.findByIdAndUpdate(renterWallet._id, {
+            $inc: { lockedPaise: -rentalPaise }
+        }).orFail();
     }
 
     // 3. Credit rental earnings to Lender's wallet
     if (lenderNetEarning > 0) {
         const rentalEarningKey = `RENTAL_EARNING:${bookingDoc._id}`;
-        try {
-            const freshLender = await Wallet.findById(lenderWallet._id);
-            await WalletLedger.create({
-                wallet: lenderWallet._id,
-                user: lenderId,
-                type: 'RENTAL_EARNING',
-                balanceDeltaPaise: lenderNetEarning,
-                lockedDeltaPaise: 0,
-                balanceAfterPaise: freshLender.balancePaise + lenderNetEarning,
-                lockedAfterPaise: freshLender.lockedPaise,
-                booking: bookingDoc._id,
-                idempotencyKey: rentalEarningKey,
-                note: `Rental earnings for booking ${bookingDoc._id}`
-            });
-            await Wallet.findByIdAndUpdate(lenderWallet._id, {
-                $inc: { balancePaise: lenderNetEarning }
-            });
-        } catch (err) {
-            if (err.code !== 11000) console.error('[Settlement] Rental earning credit error:', err.message);
-        }
+        const freshLender = await Wallet.findById(lenderWallet._id);
+        await WalletLedger.create({
+            wallet: lenderWallet._id,
+            user: lenderId,
+            type: 'RENTAL_EARNING',
+            balanceDeltaPaise: lenderNetEarning,
+            lockedDeltaPaise: 0,
+            balanceAfterPaise: freshLender.balancePaise + lenderNetEarning,
+            lockedAfterPaise: freshLender.lockedPaise,
+            booking: bookingDoc._id,
+            idempotencyKey: rentalEarningKey,
+            note: `Rental earnings for booking ${bookingDoc._id}`
+        });
+        await Wallet.findByIdAndUpdate(lenderWallet._id, {
+            $inc: { balancePaise: lenderNetEarning }
+        }).orFail();
     }
 
     // 4. Record platform commission fee
     if (commissionPaise > 0) {
         const commissionKey = `COMMISSION_FEE:${bookingDoc._id}`;
-        try {
-            const freshLender = await Wallet.findById(lenderWallet._id);
-            await WalletLedger.create({
-                wallet: lenderWallet._id,
-                user: lenderId,
-                type: 'COMMISSION_FEE',
-                balanceDeltaPaise: 0,
-                lockedDeltaPaise: 0,
-                balanceAfterPaise: freshLender.balancePaise,
-                lockedAfterPaise: freshLender.lockedPaise,
-                booking: bookingDoc._id,
-                idempotencyKey: commissionKey,
-                note: `Platform fee on booking ${bookingDoc._id}`
-            });
-        } catch (err) {
-            if (err.code !== 11000) console.error('[Settlement] Commission fee error:', err.message);
-        }
+        const freshLender = await Wallet.findById(lenderWallet._id);
+        await WalletLedger.create({
+            wallet: lenderWallet._id,
+            user: lenderId,
+            type: 'COMMISSION_FEE',
+            balanceDeltaPaise: 0,
+            lockedDeltaPaise: 0,
+            balanceAfterPaise: freshLender.balancePaise,
+            lockedAfterPaise: freshLender.lockedPaise,
+            booking: bookingDoc._id,
+            idempotencyKey: commissionKey,
+            note: `Platform fee on booking ${bookingDoc._id}`
+        });
     }
 
     // 5. Update booking fundsState to 'SETTLED'
     const updated = await Booking.findByIdAndUpdate(
         bookingDoc._id,
-        { fundsState: 'SETTLED' },
+        { fundsState: 'SETTLED', receiptEmailRetryAt: new Date() },
         { new: true }
     );
+    if (updated) {
+        try {
+            await deliverReceiptEmail(updated._id);
+        } catch (err) {
+            console.warn('[Mail] Final receipt remains pending:', err.message);
+        }
+    }
     return updated || bookingDoc;
+}
+
+// A crashed sender leaves a short lease. Retries deliver the saved message only.
+async function deliverReceiptEmail(bookingId) {
+    const now = new Date();
+    const lease = new Date(now.getTime() + 60000);
+    const booking = await Booking.findOneAndUpdate({
+        _id: bookingId, status: 'Completed', fundsState: 'SETTLED', receiptEmailSentAt: null,
+        receiptEmailRetryAt: { $type: 'date', $lte: now }
+    }, { $set: { receiptEmailRetryAt: lease } }, { new: true })
+        .select('+receiptEmailMessage +receiptEmailFirstAttemptAt')
+        .populate('listing', 'title').populate('renter', 'email').lean();
+    if (!booking) return;
+    const claim = { _id: bookingId, receiptEmailRetryAt: lease };
+    // Outside the provider deduplication window, an unconfirmed send needs review.
+    if (booking.receiptEmailFirstAttemptAt && now - booking.receiptEmailFirstAttemptAt >= 23 * 3600000) {
+        await Booking.updateOne(claim, { $set: { receiptEmailRetryAt: null } });
+        console.warn('[Mail] Verify receipt delivery before resending booking', bookingId);
+        return;
+    }
+
+    let message = booking.receiptEmailMessage;
+    if (!message) {
+        await addBookingCosts([booking]);
+        message = buildReceipt(booking, bookingLink('receipt', bookingId));
+    }
+    if (!booking.receiptEmailFirstAttemptAt) {
+        const saved = await Booking.updateOne(claim, { $set: {
+            receiptEmailMessage: message, receiptEmailFirstAttemptAt: now
+        } });
+        if (!saved.matchedCount) return;
+    }
+    try {
+        await sendReceiptEmail(message);
+    } catch (err) {
+        if (err.definitelyNotSent && !booking.receiptEmailFirstAttemptAt) {
+            await Booking.updateOne(claim, { $unset: { receiptEmailFirstAttemptAt: 1 } });
+        }
+        throw err;
+    }
+    await Booking.updateOne(claim, {
+        $set: { receiptEmailSentAt: new Date(), receiptEmailRetryAt: null },
+        $unset: { receiptEmailMessage: 1, receiptEmailFirstAttemptAt: 1 }
+    });
 }
 
 /**
@@ -345,6 +379,18 @@ async function runLifecycleHygiene() {
         await applyLifecycleTransitions(candidates);
     } catch (err) {
         console.error('[Lifecycle Hygiene] Sweep error:', err.message);
+    }
+    try {
+        const due = await Booking.find({ receiptEmailRetryAt: { $type: 'date', $lte: new Date() } }).select('_id').lean();
+        for (const booking of due) {
+            try {
+                await deliverReceiptEmail(booking._id);
+            } catch (err) {
+                console.warn('[Mail] Final receipt retry failed:', err.message);
+            }
+        }
+    } catch (err) {
+        console.error('[Mail] Could not load pending receipts:', err.message);
     }
 }
 
@@ -1272,12 +1318,12 @@ exports.confirmReturn = async (req, res) => {
         }
 
         // Release security deposit to tenant, credit rental earnings to lender minus commission
-        await settleBookingFunds(updated);
+        const settled = await settleBookingFunds(updated);
 
         return res.status(200).json({
             success: true,
-            message: 'Return confirmed and booking completed successfully. Security deposit refunded to renter wallet.',
-            data: updated
+            message: 'Return confirmed and booking completed successfully.',
+            data: settled
         });
     } catch (err) {
         return res.status(500).json({ success: false, message: 'Internal server error' });
