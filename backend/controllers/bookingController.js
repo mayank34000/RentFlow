@@ -163,46 +163,63 @@ async function completeBooking(filter) {
 }
 
 // A crashed sender leaves a short lease. Retries deliver the saved message only.
-async function deliverReceiptEmail(bookingId) {
+async function deliverReceiptEmail(bookingId, kind = 'final') {
+    const isPayment = kind === 'payment';
+    const prefix = isPayment ? 'paymentReceipt' : 'receiptEmail';
+    const retryAt = prefix + 'RetryAt';
+    const sentAt = prefix + 'SentAt';
+    const firstAttempt = prefix + 'FirstAttemptAt';
+    const savedMessage = prefix + 'Message';
+    const eligible = isPayment ? { paymentStatus: 'PAID' } : { status: 'Completed', fundsState: 'SETTLED' };
     const now = new Date();
     const lease = new Date(now.getTime() + 60000);
     const booking = await Booking.findOneAndUpdate({
-        _id: bookingId, status: 'Completed', fundsState: 'SETTLED', receiptEmailSentAt: null,
-        receiptEmailRetryAt: { $type: 'date', $lte: now }
-    }, { $set: { receiptEmailRetryAt: lease } }, { new: true })
-        .select('+receiptEmailMessage +receiptEmailFirstAttemptAt')
+        _id: bookingId, ...eligible, [sentAt]: null,
+        [retryAt]: { $type: 'date', $lte: now }
+    }, { $set: { [retryAt]: lease } }, { new: true })
+        .select('+' + savedMessage + ' +' + firstAttempt + (isPayment ? ' +paymentReceiptSnapshot' : ''))
         .populate('listing', 'title').populate('renter', 'email').populate('lender', 'name').lean();
     if (!booking) return;
-    const claim = { _id: bookingId, receiptEmailRetryAt: lease };
-    // Outside the provider deduplication window, an unconfirmed send needs review.
-    if (booking.receiptEmailFirstAttemptAt && now - booking.receiptEmailFirstAttemptAt >= 23 * 3600000) {
-        await Booking.updateOne(claim, { $set: { receiptEmailRetryAt: null } });
+    const claim = { _id: bookingId, [retryAt]: lease };
+    // SMTP has no idempotency window. Review an ambiguous send before retrying.
+    if (booking[firstAttempt] && (booking[savedMessage]?.transport === 'smtp' || now - booking[firstAttempt] >= 23 * 3600000)) {
+        await Booking.updateOne(claim, { $set: { [retryAt]: null } });
         console.warn('[Mail] Verify receipt delivery before resending booking', bookingId);
         return;
     }
 
-    let message = booking.receiptEmailMessage;
+    let message = booking[savedMessage];
     if (!message) {
-        await addBookingCosts([booking]);
-        message = await buildReceipt(booking, bookingLink('receipt', bookingId));
+        if (isPayment) {
+            // Use the original payment figures even if a retry follows an extension or refund.
+            Object.assign(booking, booking.paymentReceiptSnapshot);
+            message = await buildReceipt(booking, null, kind);
+        } else {
+            await addBookingCosts([booking]);
+            message = await buildReceipt(booking, bookingLink('receipt', bookingId));
+        }
     }
-    if (!booking.receiptEmailFirstAttemptAt) {
+    if (!booking[savedMessage] && process.env.SMTP_HOST && process.env.SMTP_PORT && process.env.SMTP_USER && process.env.SMTP_PASS &&
+        (!process.env.RESEND_API_KEY || /onboarding@resend\.dev/i.test(process.env.MAIL_FROM || ''))) {
+        message.transport = 'smtp';
+    }
+    if (!booking[firstAttempt]) {
         const saved = await Booking.updateOne(claim, { $set: {
-            receiptEmailMessage: message, receiptEmailFirstAttemptAt: now
+            [savedMessage]: message, [firstAttempt]: now
         } });
         if (!saved.matchedCount) return;
     }
     try {
         await sendReceiptEmail(message);
     } catch (err) {
-        if (err.definitelyNotSent && !booking.receiptEmailFirstAttemptAt) {
-            await Booking.updateOne(claim, { $unset: { receiptEmailFirstAttemptAt: 1 } });
+        if (err.definitelyNotSent && !booking[firstAttempt]) {
+            await Booking.updateOne(claim, { $unset: { [firstAttempt]: 1 } });
         }
         throw err;
     }
     await Booking.updateOne(claim, {
-        $set: { receiptEmailSentAt: new Date(), receiptEmailRetryAt: null },
-        $unset: { receiptEmailMessage: 1, receiptEmailFirstAttemptAt: 1 }
+        $set: { [sentAt]: new Date(), [retryAt]: null },
+        $unset: { [savedMessage]: 1, [firstAttempt]: 1 }
     });
 }
 
@@ -322,18 +339,22 @@ async function runLifecycleHygiene() {
         console.error('[Lifecycle Hygiene] Sweep error:', err.message);
     }
     try {
-        const due = await Booking.find({ receiptEmailRetryAt: { $type: 'date', $lte: new Date() } }).select('_id').lean();
-        for (const booking of due) {
-            try {
-                await deliverReceiptEmail(booking._id);
-            } catch (err) {
-                console.warn('[Mail] Final receipt retry failed:', err.message);
+        for (const [kind, field] of [['payment', 'paymentReceiptRetryAt'], ['final', 'receiptEmailRetryAt']]) {
+            const due = await Booking.find({ [field]: { $type: 'date', $lte: new Date() } }).select('_id').lean();
+            for (const booking of due) {
+                try {
+                    await deliverReceiptEmail(booking._id, kind);
+                } catch (err) {
+                    console.warn('[Mail] Receipt retry failed:', err.message);
+                }
             }
         }
     } catch (err) {
         console.error('[Mail] Could not load pending receipts:', err.message);
     }
 }
+
+exports.deliverReceiptEmail = deliverReceiptEmail;
 
 // 15-minute background timer (in-syllabus standard Node.js setInterval)
 const HYGIENE_INTERVAL_MS = 15 * 60 * 1000;
@@ -945,6 +966,50 @@ exports.reviewExtension = async (req, res) => {
     }
 };
 
+exports.createExtensionOrder = async (req, res) => {
+    const { id, extensionId } = req.params;
+    if (![id, extensionId].every(v => mongoose.isValidObjectId(v))) return extensionError(res, 400, 'Invalid extension.');
+    try {
+        const booking = await Booking.findOne(activeExtensionBooking(id, 'renter', req.user._id));
+        const ext = booking?.extensions.id(extensionId);
+        if (ext?.status !== 'Approved' || +ext.from !== +booking.endDate) return extensionError(res, 409, 'Extension is no longer payable.');
+        if ((await checkBookingOverlap(booking.listing, ext.from, ext.until)).length) return extensionError(res, 409, 'The extra dates are no longer available.');
+        const wallet = await getOrCreateWallet(req.user._id);
+        const total = ext.subtotalPaise + ext.feePaise;
+        const amount = req.body?.useWallet === true ? Math.max(0, total - wallet.balancePaise) : total;
+        if (amount < 100) return extensionError(res, 400, 'Razorpay requires at least ₹1. Use your wallet for smaller amounts.');
+        if (amount + wallet.balancePaise + wallet.lockedPaise > 10000000) return extensionError(res, 400, 'Payment would exceed the wallet limit.');
+        const order = await getRazorpayClient().orders.create({ amount, currency: 'INR', receipt: 'ext_' + new mongoose.Types.ObjectId() });
+        await TopupOrder.create({ user: req.user._id, booking: id, extension: extensionId, purpose: 'EXTENSION',
+            razorpayOrderId: order.id, amountPaise: amount });
+        return res.json({ success: true, data: { keyId: process.env.RAZORPAY_KEY_ID, orderId: order.id, amount, currency: 'INR' } });
+    } catch (err) {
+        return extensionError(res, err.statusCode === 503 ? 503 : 500, 'Could not open extension checkout.');
+    }
+};
+
+exports.verifyExtensionCapture = async (req, res, next) => {
+    const { id, extensionId } = req.params;
+    const { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature } = req.body || {};
+    if (![id, extensionId].every(v => mongoose.isValidObjectId(v)) ||
+        ![orderId, paymentId, signature].every(v => typeof v === 'string' && v.length)) return extensionError(res, 400, 'Invalid payment details.');
+    try {
+        const order = await TopupOrder.findOne({ user: req.user._id, booking: id, extension: extensionId,
+            purpose: 'EXTENSION', razorpayOrderId: orderId });
+        if (!order) return extensionError(res, 404, 'Extension payment order unavailable.');
+        if (!validatePaymentVerification({ order_id: orderId, payment_id: paymentId }, signature, process.env.RAZORPAY_KEY_SECRET)) {
+            return extensionError(res, 400, 'Invalid payment signature.');
+        }
+        const capture = await getRazorpayClient().payments.fetch(paymentId);
+        if (capture?.status !== 'captured' || capture.currency !== 'INR' || capture.order_id !== orderId ||
+            Number(capture.amount) !== order.amountPaise) return extensionError(res, 400, 'Payment does not match the extension order.');
+        res.locals.extensionCapture = { orderId: order._id, paymentId };
+        return next();
+    } catch {
+        return extensionError(res, 503, 'Could not verify the payment. Retry verification.');
+    }
+};
+
 exports.payExtension = async (req, res) => {
     const { id, extensionId } = req.params;
     if (![id, extensionId].every(v => mongoose.isValidObjectId(v))) return extensionError(res, 400, 'Invalid extension.');
@@ -954,6 +1019,21 @@ exports.payExtension = async (req, res) => {
             const booking = await Booking.findOne({ _id: id, renter: req.user._id }).session(session);
             const ext = booking?.extensions.id(extensionId);
             if (!ext) return { error: 'Extension unavailable for this account.' };
+            // Preserve captured funds in the wallet if the extension changed while checkout was open.
+            const capture = res.locals.extensionCapture;
+            if (capture) {
+                const order = await TopupOrder.findById(capture.orderId).session(session);
+                if (order.status === 'PAID' && order.razorpayPaymentId !== capture.paymentId) return { error: 'Order already paid with another payment.' };
+                if (order.status !== 'PAID') {
+                    const wallet = await bookingWallet(req.user._id, session);
+                    await postWalletEntry(session, booking, wallet, 'TOPUP', order.amountPaise, 0, {
+                        idempotencyKey: 'TOPUP:' + order.razorpayOrderId, razorpayPaymentId: capture.paymentId
+                    });
+                    order.status = 'PAID';
+                    order.razorpayPaymentId = capture.paymentId;
+                    await order.save({ session });
+                }
+            }
             if (ext.status === 'Paid') return { data: ext };
             if (ext.status !== 'Approved' || booking.status !== 'Active' || booking.fundsState !== 'HELD'
                 || booking.paymentStatus !== 'PAID' || booking.endDate <= new Date() || +booking.endDate !== +ext.from) {
@@ -990,7 +1070,8 @@ exports.payExtension = async (req, res) => {
             await booking.save({ session });
             return { data: ext };
         });
-        if (outcome.error) return extensionError(res, 409, outcome.error);
+        if (outcome.error) return extensionError(res, 409, outcome.error +
+            (res.locals.extensionCapture ? ' Check your wallet for the captured amount.' : ''));
         return res.json({ success: true, data: outcome.data });
     } catch (err) {
         if (err.code === 20) return extensionError(res, 503, 'Extension payments require a transaction-capable MongoDB deployment.');
@@ -1096,7 +1177,7 @@ exports.cancelBooking = async (req, res) => {
                 renter: req.user._id,
                 $or: [
                     { status: 'Pending' },
-                    { status: 'Approved', startDate: { $gt: now } }
+                    { status: 'Approved', paymentStatus: { $ne: 'PAID' }, startDate: { $gt: now } }
                 ]
             },
             { status: 'Cancelled' },
@@ -1676,7 +1757,7 @@ exports.getPaymentQuote = async (req, res) => {
 // A captured gateway payment belongs to the renter even if the booking has since
 // expired or another payment has already covered it. Credit that order exactly once.
 async function fundBooking(bookingId, renterId, payment) {
-    return mongoose.connection.transaction(async session => {
+    const outcome = await mongoose.connection.transaction(async session => {
         const booking = await Booking.findById(bookingId).session(session);
         const fail = (status, message) => ({ status, body: { success: false, message } });
         if (!booking) return fail(404, 'Booking not found.');
@@ -1714,17 +1795,30 @@ async function fundBooking(bookingId, renterId, payment) {
         }
         await postWalletEntry(session, booking, wallet, 'RENTAL_HOLD', -rental, rental);
         if (deposit) await postWalletEntry(session, booking, wallet, 'DEPOSIT_HOLD', -deposit, deposit);
-        booking.status = 'Active';
+        // A paid reservation becomes Active at its scheduled start in the lifecycle sweep.
         booking.paymentStatus = 'PAID';
         booking.fundsState = 'HELD';
-        booking.startDate = booking.paidAt = now;
+        booking.paidAt = now;
         if (payment) {
             booking.razorpayOrderId = payment.orderId;
             booking.razorpayPaymentId = payment.id;
         }
+        booking.paymentReceiptRetryAt = now;
         await booking.save({ session });
+        await Booking.updateOne({ _id: booking._id }, { $set: { paymentReceiptSnapshot: {
+            startDate: booking.startDate, endDate: booking.endDate,
+            costs: bookingCosts(booking, { RENTAL_HOLD: rental, DEPOSIT_HOLD: deposit })
+        } } }, { session });
         return { status: 200, body: { success: true, message: 'Payment completed and rental confirmed!', data: booking } };
     });
+    if (outcome.body.data?.paymentReceiptRetryAt) {
+        try {
+            await deliverReceiptEmail(bookingId, 'payment');
+        } catch (err) {
+            console.warn('[Mail] Payment receipt remains pending:', err.message);
+        }
+    }
+    return outcome;
 }
 
 function paymentFailure(res, err) {

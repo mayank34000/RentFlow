@@ -163,11 +163,61 @@ function RentalExtension({ item, borrowing, refresh }) {
     const [until, setUntil] = useState('');
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
+    const [checkout, setCheckout] = useState(null);
+    const [pendingProof, setPendingProof] = useState(null);
     const latest = item.extensions.at(-1);
     const open = latest && ['Requested', 'Approved'].includes(latest.status);
     const active = item.status === 'Active' && item.paymentStatus === 'PAID' &&
         item.fundsState === 'HELD' && new Date(item.endDate) > Date.now();
     if (!latest && !(borrowing && active)) return null;
+
+    const amount = latest ? latest.subtotalPaise + latest.feePaise : 0;
+    const path = `/api/bookings/${item.id}/extensions/${latest?._id}`;
+    async function choosePayment() {
+        setBusy(true);
+        setError('');
+        try {
+            const { data } = await apiRequest('/api/wallet?limit=1');
+            setCheckout({ extensionId: latest._id, balance: data.data.wallet.balancePaise });
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    async function verify(proof) {
+        setPendingProof({ extensionId: latest._id, proof });
+        setBusy(true);
+        setError('');
+        try {
+            await apiRequest(path + '/verify', { method: 'POST', body: proof });
+            setPendingProof(null);
+            setCheckout(null);
+            await refresh();
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    async function openGateway(useWallet) {
+        setBusy(true);
+        setError('');
+        try {
+            if (!window.Razorpay) throw new Error('Razorpay is unavailable. Refresh the page and try again.');
+            const { data } = await apiRequest(path + '/order', { method: 'POST', body: { useWallet } });
+            const order = data.data;
+            const checkout = new window.Razorpay({ key: order.keyId, order_id: order.orderId, amount: order.amount,
+                currency: order.currency, name: 'RentFlow', description: 'Rental extension: ' + item.itemTitle,
+                handler: verify, modal: { ondismiss: () => setBusy(false) } });
+            checkout.open();
+        } catch (err) {
+            setError(err.message);
+            setBusy(false);
+        }
+    }
 
     async function submit(action) {
         setBusy(true);
@@ -207,10 +257,26 @@ function RentalExtension({ item, borrowing, refresh }) {
                 <button type="button" className="btn-receipt" disabled={busy} onClick={() => submit('approve')}>Approve extension</button>
                 <button type="button" className="btn-receipt" disabled={busy} onClick={() => submit('decline')}>Decline extension</button>
             </>}
-            {active && borrowing && latest?.status === 'Approved' &&
-                <button type="button" className="btn-primary" disabled={busy} onClick={() => submit('pay')}>
-                    Pay {formatCost(latest.subtotalPaise + latest.feePaise)} from wallet
-                </button>}
+            {active && borrowing && latest?.status === 'Approved' && (
+                checkout?.extensionId !== latest._id
+                    ? <button type="button" className="btn-primary" disabled={busy} onClick={choosePayment}>Pay {formatCost(amount)}</button>
+                    : <div aria-label="Extension payment options">
+                        <p>Available wallet balance: {formatCost(checkout.balance)}</p>
+                        {pendingProof?.extensionId === latest._id
+                            ? <button type="button" className="btn-primary" disabled={busy} onClick={() => verify(pendingProof.proof)}>Retry verification</button>
+                            : <>
+                                <button type="button" className="btn-receipt" disabled={busy || checkout.balance < amount}
+                                    onClick={() => submit('pay')}>Pay {formatCost(amount)} from wallet</button>
+                                {checkout.balance > 0 && amount - checkout.balance >= 100 &&
+                                    <button type="button" className="btn-receipt" disabled={busy} onClick={() => openGateway(true)}>
+                                        Use wallet + pay {formatCost(amount - checkout.balance)} via Razorpay
+                                    </button>}
+                                {amount >= 100 && <button type="button" className="btn-primary" disabled={busy} onClick={() => openGateway(false)}>
+                                    Pay {formatCost(amount)} via Razorpay
+                                </button>}
+                            </>}
+                    </div>
+            )}
             {active && borrowing && open &&
                 <button type="button" className="btn-receipt" disabled={busy} onClick={() => submit('withdraw')}>Withdraw request</button>}
             {error && <p role="alert">{error}</p>}
@@ -308,6 +374,32 @@ function mapBookingToUI(booking) {
 // COMPONENT
 // ============================================================================
 
+function PendingSettlementNote({ costs }) {
+    if (costs?.state !== 'Awaiting settlement' || costs.finalCostPaise != null) return null;
+    const charges = costs.rentalChargePaise + costs.feePaise;
+    return (
+        <p className="receipt-settlement-note">
+            Rental charge including platform fee: <strong>{formatCost(charges)}</strong>.{' '}
+            {costs.depositCollectedPaise > 0
+                ? 'The final cost will reflect any refunds or deposit deductions after settlement.'
+                : 'The final cost will appear after settlement.'}
+        </p>
+    );
+}
+
+function historyGroup(booking) {
+    if (booking.status === 'Approved' && booking.paymentStatus !== 'PAID') return 'Pending';
+    if (['Pending', 'Approved', 'Active', 'Returned', 'Completed'].includes(booking.status)) return booking.status;
+    return 'Other';
+}
+
+const historyTabs = {
+    borrowing: { All: 'All rentals', Pending: 'Pending', Approved: 'Ready to start', Active: 'Active rentals',
+        Returned: 'Awaiting inspection', Completed: 'Completed', Other: 'Other' },
+    lending: { All: 'All lending requests', Pending: 'Pending requests & payments', Approved: 'Ready for handover',
+        Active: 'On loan', Returned: 'Returns to inspect', Completed: 'Closed loans', Other: 'Other requests' }
+};
+
 export default function BookingHistory() {
     // ── Shared hooks ──────────────────────────────────────────────────────────
     useTheme();
@@ -319,10 +411,12 @@ export default function BookingHistory() {
     const [showProfileMenu, setShowProfileMenu] = useState(false);
 
     // ── Booking state ─────────────────────────────────────────────────────────
-    const allBookingsRef = useRef([]);
+    const [bookings, setBookings] = useState([]);
+    const activeMode = useRef('borrowing');
+    const latestRequest = useRef(0);
     const [viewMode, setViewMode] = useState('borrowing'); // 'borrowing' | 'lending'
     const [currentFilter, setCurrentFilter] = useState('All');
-    const [displayedOrders, setDisplayedOrders] = useState([]);
+    const displayedOrders = currentFilter === 'All' ? bookings : bookings.filter(b => historyGroup(b) === currentFilter);
 
     // ── Action feedback state ─────────────────────────────────────────────────
     const [actionLoading, setActionLoading] = useState({});
@@ -334,8 +428,14 @@ export default function BookingHistory() {
     const [isLoading, setIsLoading] = useState(true);
     const [apiError, setApiError] = useState('');
 
-    // ── Stats state ───────────────────────────────────────────────────────────
-    const [stats, setStats] = useState({ total: 0, active: 0, completed: 0, returned: 0, pending: 0, spent: 0 });
+    const stats = {
+        total: bookings.length,
+        pending: bookings.filter(b => historyGroup(b) === 'Pending').length,
+        active: bookings.filter(b => b.status === 'Active').length,
+        returned: bookings.filter(b => b.status === 'Returned').length,
+        completed: bookings.filter(b => b.status === 'Completed').length,
+        spent: bookings.reduce((sum, b) => sum + (b.costs.finalCostPaise ?? 0), 0)
+    };
 
     // ── Countdown state (map: bookingId → string) ─────────────────────────────
     const [countdowns, setCountdowns] = useState({});
@@ -403,36 +503,9 @@ export default function BookingHistory() {
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    const OTHER_STATUSES = ['Rejected', 'Cancelled', 'Expired', 'Overdue', 'Disputed'];
-
-    const calcStats = useCallback((bookings) => {
-        const activeCount    = bookings.reduce((c, b) => b.status === 'Active'    ? c + 1 : c, 0);
-        const completedCount = bookings.reduce((c, b) => b.status === 'Completed' ? c + 1 : c, 0);
-        const returnedCount  = bookings.reduce((c, b) => b.status === 'Returned'  ? c + 1 : c, 0);
-        const pendingCount   = bookings.reduce((c, b) => b.status === 'Pending'   ? c + 1 : c, 0);
-        const settledCost = bookings.reduce((sum, b) => sum + (b.costs.finalCostPaise ?? 0), 0);
-
-        setStats({
-            total:     bookings.length,
-            active:    activeCount,
-            completed: completedCount,
-            returned:  returnedCount,
-            pending:   pendingCount,
-            spent:     settledCost
-        });
-    }, []);
-
-    const buildDisplayedOrders = useCallback((bookings, filter) => {
-        if (filter === 'All') {
-            setDisplayedOrders(bookings);
-        } else if (filter === 'Other') {
-            setDisplayedOrders(bookings.filter(b => OTHER_STATUSES.includes(b.status)));
-        } else {
-            setDisplayedOrders(bookings.filter(b => b.status === filter));
-        }
-    }, []);
-
     const loadData = useCallback(async (mode) => {
+        if (mode !== activeMode.current) return;
+        const request = ++latestRequest.current;
         setIsLoading(true);
         setApiError('');
         setActionMessage('');
@@ -444,12 +517,9 @@ export default function BookingHistory() {
                 ? responseData.data
                 : Array.isArray(responseData) ? responseData : [];
 
-            const mapped = rawBookings.map(mapBookingToUI);
-            allBookingsRef.current = mapped;
-
-            calcStats(mapped);
-            buildDisplayedOrders(mapped, currentFilter);
+            if (request === latestRequest.current) setBookings(rawBookings.map(mapBookingToUI));
         } catch (err) {
+            if (request !== latestRequest.current) return;
             if (err.name === 'TypeError' && err.message.includes('fetch')) {
                 setApiError('Cannot reach the server. Please try again.');
             } else if (err.status === 401) {
@@ -459,12 +529,11 @@ export default function BookingHistory() {
             } else {
                 setApiError(err.message || 'Unable to load bookings.');
             }
-            allBookingsRef.current = [];
-            setDisplayedOrders([]);
+            setBookings([]);
         } finally {
-            setIsLoading(false);
+            if (request === latestRequest.current) setIsLoading(false);
         }
-    }, [currentFilter, calcStats, buildDisplayedOrders]);
+    }, []);
 
     // Existing hook 1: Initial auth check and data load
     useEffect(() => {
@@ -485,24 +554,16 @@ export default function BookingHistory() {
                 navigate('/login', { replace: true, state: { paymentBookingId: paymentId, receiptBookingId: receiptId } });
                 return;
             }
-            if (paymentId === null && receiptId === null) loadData('borrowing');
+            if (paymentId === null && receiptId === null) loadData(activeMode.current);
         } else {
             navigate('/login', { replace: true, state: { paymentBookingId: paymentId, receiptBookingId: receiptId } });
         }
     }, [loadData, navigate, paymentId, receiptId]);
 
-    // Existing hook 2: Re-compute displayed orders when filter changes
-    useEffect(() => {
-        if (!isLoading && !apiError) {
-            buildDisplayedOrders(allBookingsRef.current, currentFilter);
-        }
-    }, [currentFilter, isLoading, apiError, buildDisplayedOrders]);
-
     // ── Countdown timer ───────────────────────────────────────────────────────
 
     useEffect(() => {
         const tick = () => {
-            const bookings = allBookingsRef.current;
             const newCountdowns = {};
 
             bookings.forEach(item => {
@@ -539,14 +600,17 @@ export default function BookingHistory() {
             setCountdowns(newCountdowns);
         };
 
+        tick();
         const intervalId = setInterval(tick, 1000);
         return () => clearInterval(intervalId);
-    }, []);
+    }, [bookings]);
 
     // ── Mode Switch & Lifecycle Action Handlers (Stage 3) ───────────────────
 
     const handleModeChange = (mode) => {
         if (mode === viewMode) return;
+        activeMode.current = mode;
+        setBookings([]);
         setViewMode(mode);
         setCurrentFilter('All');
         loadData(mode);
@@ -881,7 +945,7 @@ export default function BookingHistory() {
     const quoteExpired = paymentModal.quote && Date.now() >= new Date(paymentModal.quote.paymentDueAt).getTime();
     const paymentDisabled = paymentModal.actionLoading || Boolean(paymentModal.success) || quoteExpired;
 
-    const FILTERS = ['All', 'Pending', 'Approved', 'Active', 'Returned', 'Completed', 'Other'];
+    const tabs = historyTabs[viewMode];
 
     // ── Render ────────────────────────────────────────────────────────────────
 
@@ -901,7 +965,7 @@ export default function BookingHistory() {
                 <main className="main-content">
                     <div className="page-header">
                         <div>
-                            <h1 className="page-title">My Rentals</h1>
+                            <h1 className="page-title">{viewMode === 'borrowing' ? 'My Rentals' : 'My Lending'}</h1>
                             <p className="page-subtitle">Track and manage your rental requests and listed items.</p>
                         </div>
                         {isLoggedIn && viewMode === 'borrowing' && (
@@ -954,7 +1018,7 @@ export default function BookingHistory() {
                                     <div className="stat-value" style={{ color: '#60a5fa' }}>{stats.completed}</div>
                                 </div>
                                 <div className="stat-card">
-                                    <div className="stat-title">Returned</div>
+                                    <div className="stat-title">Awaiting Inspection</div>
                                     <div className="stat-value" style={{ color: '#a855f7' }}>{stats.returned}</div>
                                 </div>
                                 <div className="stat-card">
@@ -965,19 +1029,23 @@ export default function BookingHistory() {
                         ) : (
                             <>
                                 <div className="stat-card">
-                                    <div className="stat-title">Pending Requests</div>
+                                    <div className="stat-title">Pending Requests &amp; Payments</div>
                                     <div className="stat-value" style={{ color: '#f59e0b' }}>{stats.pending}</div>
                                 </div>
                                 <div className="stat-card">
-                                    <div className="stat-title">Active Rentals</div>
+                                    <div className="stat-title">On Loan</div>
                                     <div className="stat-value" style={{ color: '#10b981' }}>{stats.active}</div>
                                 </div>
                                 <div className="stat-card">
-                                    <div className="stat-title">Completed</div>
+                                    <div className="stat-title">Closed Loans</div>
                                     <div className="stat-value" style={{ color: '#60a5fa' }}>{stats.completed}</div>
                                 </div>
                                 <div className="stat-card">
-                                    <div className="stat-title">Total Listed Bookings</div>
+                                    <div className="stat-title">Returns to Inspect</div>
+                                    <div className="stat-value">{stats.returned}</div>
+                                </div>
+                                <div className="stat-card">
+                                    <div className="stat-title">Total Lending Requests</div>
                                     <div className="stat-value">{stats.total}</div>
                                 </div>
                             </>
@@ -986,13 +1054,13 @@ export default function BookingHistory() {
 
                     {/* Filter Tabs */}
                     <div className="filter-tabs">
-                        {FILTERS.map(f => (
+                        {Object.entries(tabs).map(([f, label]) => (
                             <button
                                 key={f}
                                 className={`filter-tab${currentFilter === f ? ' active' : ''}`}
                                 onClick={() => setCurrentFilter(f)}
                             >
-                                {f === 'All' ? 'All Rentals' : f}
+                                {label}
                             </button>
                         ))}
                     </div>
@@ -1073,7 +1141,7 @@ export default function BookingHistory() {
                                                         <>Renter: <span>{item.renterName}</span></>
                                                     )}
                                                 </div>
-                                                <div className="order-meta">Dates: <span>{dateStr} ({item.duration} days)</span></div>
+                                                <div className="order-meta">Dates: <span>{dateStr} ({item.duration} {item.duration === 1 ? 'day' : 'days'})</span></div>
                                                 {item.status === 'Approved' && item.paymentStatus === 'AWAITING_PAYMENT' && (
                                                     <div className="order-meta" style={{ color: '#f59e0b', fontWeight: 600 }}>
                                                         ⏳ Payment due: {countdowns['due_' + item.id] || 'Calculating...'}
@@ -1107,7 +1175,7 @@ export default function BookingHistory() {
                                                 <div className={`order-status-badge ${statusClass}`}>
                                                     {item.status === 'Approved'
                                                         ? (item.paymentStatus === 'PAID' ? 'Approved (Paid)' : 'Approved (Payment Due)')
-                                                        : item.status}
+                                                        : item.status === 'Returned' ? tabs.Returned : item.status}
                                                 </div>
                                                 {['Active', 'Overdue', 'Returned', 'Completed', 'Disputed'].includes(item.status) &&
                                                     <ConditionComparison bookingId={item.id} />}
@@ -1175,7 +1243,7 @@ export default function BookingHistory() {
                                                             💳 Pay Now · {formatCost(item.quotePaise)}
                                                         </button>
                                                     )}
-                                                    {['Pending', 'Approved'].includes(item.status) && (
+                                                    {['Pending', 'Approved'].includes(item.status) && item.paymentStatus !== 'PAID' && (
                                                         <button
                                                             className="btn-danger"
                                                             style={{ padding: '6px 12px', fontSize: 13, backgroundColor: '#ef4444', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer' }}
@@ -1329,12 +1397,15 @@ export default function BookingHistory() {
                             </div>
 
                             <div className="receipt-breakdown">
-                                {costRows(receiptModal.booking.costs).map(([label, value]) => (
+                                {costRows(receiptModal.booking.costs)
+                                    .filter(([label, value]) => label !== 'Final rental cost' || value !== 'Awaiting settlement')
+                                    .map(([label, value]) => (
                                     <div key={label} className={label === 'Final rental cost' ? 'receipt-row total-row' : 'receipt-row'}>
                                         <span>{label}</span>
                                         <span>{value}</span>
                                     </div>
                                 ))}
+                                <PendingSettlementNote costs={receiptModal.booking.costs} />
                             </div>
                         </div>
                     )}

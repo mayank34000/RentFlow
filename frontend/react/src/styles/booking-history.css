@@ -415,6 +415,14 @@ body {
     color: #b0b8c6;
 }
 
+.receipt-settlement-note {
+    margin: 0;
+    text-align: left;
+    font-size: 14px;
+    line-height: 1.5;
+    color: inherit;
+}
+
 .receipt-row.total-row {
     margin-top: 8px;
     padding-top: 16px;

@@ -611,7 +611,19 @@ async function sendBookingApprovalEmail(booking) {
 module.exports = {
     sendBookingApprovalEmail,
     bookingLink,
-    sendReceiptEmail: message => transporter.sendMail(message),
+    sendReceiptEmail: async message => {
+        if (message.transport !== 'smtp') return transporter.sendMail(message);
+        const { sendMail } = require('./sendMail');
+        const result = await sendMail({
+            ...message, from: process.env.SMTP_USER,
+            attachments: message.attachments.map(file => ({ filename: file.filename,
+                content: Buffer.from(file.content, 'base64'), contentType: 'application/pdf' }))
+        });
+        if (!result.sent) throw Object.assign(new Error('SMTP receipt delivery was not confirmed.'), {
+            definitelyNotSent: result.reason === 'not_configured' || result.definitelyNotSent
+        });
+        return result;
+    },
     sendOtpEmail,
     sendForgotPasswordOtpEmail,
 };

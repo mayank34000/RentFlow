@@ -2,11 +2,11 @@
 
 const { jsPDF } = require('jspdf');
 
-exports.buildReceipt = async (booking, link) => {
+exports.buildReceipt = async (booking, link, kind = 'final') => {
     const { renderReceipt } = await import('./receiptPdf.mjs');
     const doc = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' });
     const filename = renderReceipt(doc, {
-        id: String(booking._id), itemTitle: booking.listing?.title || 'Untitled Listing',
+        receiptKind: kind, id: String(booking._id), itemTitle: booking.listing?.title || 'Untitled Listing',
         lenderName: booking.lender?.name || 'Unknown Lender',
         startDate: booking.startDate, endDate: booking.endDate, costs: booking.costs
     });
@@ -17,7 +17,8 @@ exports.buildReceipt = async (booking, link) => {
         timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short'
     });
     const lines = [
-        `Your rental of ${booking.listing?.title || 'Rental item'} is complete.`,
+        kind === 'payment' ? `Payment received for ${booking.listing?.title || 'your rental'}. Your payment receipt is attached.` :
+            `Your rental of ${booking.listing?.title || 'Rental item'} is complete.`,
         `Booking ID: ${booking._id}`,
         `Rental dates: ${dates.format(booking.startDate)} to ${dates.format(booking.endDate)} (IST)`,
         '',
@@ -30,10 +31,10 @@ exports.buildReceipt = async (booking, link) => {
     if (costs.rentalRefundPaise) lines.push(`Rental payment refunded: ${money(costs.rentalRefundPaise)}`);
     if (costs.depositDeductedPaise) lines.push(`Deposit deducted: ${money(costs.depositDeductedPaise)}`);
     lines.push(`Final rental cost: ${costs.finalCostPaise == null ? costs.state : money(costs.finalCostPaise)}`,
-        '', `Download receipt (sign in as the renter): ${link}`);
+        '', kind === 'payment' ? 'A final receipt will follow after settlement.' : `Download receipt (sign in as the renter): ${link}`);
     return {
         attachments: [{ filename, content: Buffer.from(doc.output('arraybuffer')).toString('base64') }],
-        to: booking.renter.email, subject: 'Your final RentFlow rental receipt',
-        text: lines.join('\n'), idempotencyKey: `booking-receipt/${booking._id}`
+        to: booking.renter.email, subject: kind === 'payment' ? 'Your RentFlow payment receipt' : 'Your final RentFlow rental receipt',
+        text: lines.join('\n'), idempotencyKey: kind === 'payment' ? `booking-payment/${booking._id}` : `booking-receipt/${booking._id}`
     };
 };

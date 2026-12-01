@@ -30,6 +30,7 @@ before(async () => {
     process.env.JWT_SECRET = randomUUID();
     process.env.RAZORPAY_KEY_SECRET = randomUUID();
     mock.method(require('../controllers/walletController'), 'getRazorpayClient', () => ({
+        orders: { create: async ({ amount, currency }) => ({ id: randomUUID(), amount, currency }) },
         payments: { fetch: async id => captures.get(id) }
     }));
     mock.method(require('../utils/emailService'), 'sendReceiptEmail', async message => receipts.push(message));
@@ -205,4 +206,52 @@ test('wallet-only payment can be retried after insufficient funds', async () => 
     const wallet = await Wallet.findOne({ user: booking.renter });
     assert.deepEqual([wallet.balancePaise, wallet.lockedPaise], [0, 13200]);
     assert.equal(await Ledger.countDocuments({ booking: booking.id }), 2);
+    const messages = () => receipts.filter(message => message.idempotencyKey.endsWith('/' + booking.id));
+    assert.equal(messages().length, 1);
+    assert.equal(messages()[0].subject, 'Your RentFlow payment receipt');
+    assert.match(messages()[0].text, /Awaiting settlement/);
+    assert.equal(Buffer.from(messages()[0].attachments[0].content, 'base64').subarray(0, 4).toString(), '%PDF');
+    const paid = await Booking.findById(booking.id);
+    assert.equal(+paid.startDate, +booking.startDate);
+    assert.equal(paid.status, 'Approved');
+    await request(booking, '/cancel', 'PATCH', booking.renter, undefined, 409);
+    await Booking.updateOne({ _id: booking.id }, { startDate: new Date(Date.now() - 1000) });
+    await request(booking, '', 'GET', booking.renter);
+    await request(booking, '/confirm-return', 'PATCH', booking.lender);
+    assert.deepEqual(messages().map(message => message.subject), ['Your RentFlow payment receipt', 'Your final RentFlow rental receipt']);
+    assert.notEqual(messages()[0].idempotencyKey, messages()[1].idempotencyKey);
+});
+
+test('extension checkout verifies full and split captures and preserves late payments', async () => {
+    for (const mode of ['full', 'split', 'withdrawn']) {
+        const from = new Date(Date.now() + day);
+        const until = new Date(+from + day);
+        const booking = await fixture({ endDate: from, extensions: [{ from, until, extraDays: 1,
+            subtotalPaise: 5000, feePaise: 100, status: 'Approved', paymentStatus: 'Unpaid' }] });
+        const path = '/extensions/' + booking.extensions[0].id;
+        await Wallet.create({ user: booking.renter, balancePaise: 2000, lockedPaise: 13200 });
+        const options = { useWallet: mode === 'split' };
+        await request(booking, path + '/order', 'POST', booking.lender, options, 409);
+        const { data: order } = await request(booking, path + '/order', 'POST', booking.renter, options);
+        assert.equal(order.amount, mode === 'split' ? 3100 : 5100);
+        const paymentId = randomUUID();
+        const proof = { razorpay_order_id: order.orderId, razorpay_payment_id: paymentId,
+            razorpay_signature: createHmac('sha256', process.env.RAZORPAY_KEY_SECRET).update(order.orderId + '|' + paymentId).digest('hex') };
+        const capture = { order_id: order.orderId, currency: 'INR', amount: order.amount, status: 'captured' };
+        captures.set(paymentId, { ...capture, amount: 1 });
+        const verify = expected => request(booking, path + '/verify', 'POST', booking.renter, proof, expected);
+        await verify(400);
+        assert.equal(await Ledger.countDocuments({ booking: booking.id }), 0);
+        captures.set(paymentId, capture);
+        if (mode === 'withdrawn') await request(booking, path, 'PATCH', booking.renter, { action: 'withdraw' });
+        const expected = mode === 'withdrawn' ? 409 : 200;
+        await Promise.all([verify(expected), verify(expected)]);
+        const wallet = await Wallet.findOne({ user: booking.renter });
+        const updated = await Booking.findById(booking.id);
+        assert.equal(await Ledger.countDocuments({ booking: booking.id, type: 'TOPUP' }), 1);
+        assert.equal(await Ledger.countDocuments({ booking: booking.id, type: 'RENTAL_HOLD' }), mode === 'withdrawn' ? 0 : 1);
+        assert.equal(wallet.balancePaise, mode === 'withdrawn' ? 7100 : mode === 'split' ? 0 : 2000);
+        assert.equal(wallet.lockedPaise, mode === 'withdrawn' ? 13200 : 18300);
+        assert.equal(+updated.endDate, mode === 'withdrawn' ? +from : +until);
+    }
 });

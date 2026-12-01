@@ -53,7 +53,7 @@ export function renderReceipt(doc, booking) {
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(13);
     doc.setTextColor(255, 255, 255);
-    doc.text('Rental Receipt', rm, 15, { align: 'right' });
+    doc.text(booking.receiptKind === 'payment' ? 'Payment Receipt' : 'Rental Receipt', rm, 15, { align: 'right' });
 
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.5);
@@ -135,5 +135,5 @@ export function renderReceipt(doc, booking) {
     doc.text('Payments secured by Razorpay  •  © 2026 RentFlow. All rights reserved.', W / 2, y, { align: 'center' });
 
     const fileNameSlug = booking.itemTitle.replace(/[^a-z0-9]/gi, '_').toLowerCase();
-    return `rentflow_receipt_${fileNameSlug}_${booking.id}.pdf`;
+    return `rentflow_${booking.receiptKind === 'payment' ? 'payment_receipt' : 'receipt'}_${fileNameSlug}_${booking.id}.pdf`;
 }

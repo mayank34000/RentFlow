@@ -144,6 +144,11 @@ const bookingSchema = new mongoose.Schema(
         },
 
         approvalEmailRetryAt: { type: Date, default: null },
+        paymentReceiptRetryAt: { type: Date, default: null },
+        paymentReceiptSentAt: Date,
+        paymentReceiptSnapshot: { type: mongoose.Schema.Types.Mixed, select: false },
+        paymentReceiptMessage: { type: mongoose.Schema.Types.Mixed, select: false },
+        paymentReceiptFirstAttemptAt: { type: Date, select: false },
         receiptEmailRetryAt: { type: Date, default: null },
         receiptEmailSentAt: { type: Date, default: null },
         // Save the exact message for retries with the same provider idempotency key.
@@ -242,6 +247,7 @@ const bookingSchema = new mongoose.Schema(
 // ── Indexes ───────────────────────────────────────────────────────────────────
 
 // Fast lookup: "show me all bookings made by this renter, newest first"
+bookingSchema.index({ paymentReceiptRetryAt: 1 }, { partialFilterExpression: { paymentReceiptRetryAt: { $type: 'date' } } });
 bookingSchema.index({ receiptEmailRetryAt: 1 }, { partialFilterExpression: { receiptEmailRetryAt: { $type: 'date' } } });
 
 bookingSchema.index({ renter: 1, createdAt: -1 });
