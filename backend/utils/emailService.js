@@ -27,6 +27,7 @@ const transporter = {
                     subject: message.subject,
                     text: message.text,
                     html: message.html,
+                    attachments: message.attachments,
                 }),
                 signal: AbortSignal.timeout(10000),
             });

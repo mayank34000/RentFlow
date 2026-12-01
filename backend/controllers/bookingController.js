@@ -230,7 +230,7 @@ async function deliverReceiptEmail(bookingId) {
         receiptEmailRetryAt: { $type: 'date', $lte: now }
     }, { $set: { receiptEmailRetryAt: lease } }, { new: true })
         .select('+receiptEmailMessage +receiptEmailFirstAttemptAt')
-        .populate('listing', 'title').populate('renter', 'email').lean();
+        .populate('listing', 'title').populate('renter', 'email').populate('lender', 'name').lean();
     if (!booking) return;
     const claim = { _id: bookingId, receiptEmailRetryAt: lease };
     // Outside the provider deduplication window, an unconfirmed send needs review.
@@ -243,7 +243,7 @@ async function deliverReceiptEmail(bookingId) {
     let message = booking.receiptEmailMessage;
     if (!message) {
         await addBookingCosts([booking]);
-        message = buildReceipt(booking, bookingLink('receipt', bookingId));
+        message = await buildReceipt(booking, bookingLink('receipt', bookingId));
     }
     if (!booking.receiptEmailFirstAttemptAt) {
         const saved = await Booking.updateOne(claim, { $set: {

@@ -1,6 +1,15 @@
 'use strict';
 
-exports.buildReceipt = (booking, link) => {
+const { jsPDF } = require('jspdf');
+
+exports.buildReceipt = async (booking, link) => {
+    const { renderReceipt } = await import('./receiptPdf.mjs');
+    const doc = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' });
+    const filename = renderReceipt(doc, {
+        id: String(booking._id), itemTitle: booking.listing?.title || 'Untitled Listing',
+        lenderName: booking.lender?.name || 'Unknown Lender',
+        startDate: booking.startDate, endDate: booking.endDate, costs: booking.costs
+    });
     const costs = booking.costs;
     const currency = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
     const money = paise => paise == null ? 'Unavailable' : currency.format(paise / 100);
@@ -23,6 +32,7 @@ exports.buildReceipt = (booking, link) => {
     lines.push(`Final rental cost: ${costs.finalCostPaise == null ? costs.state : money(costs.finalCostPaise)}`,
         '', `Download receipt (sign in as the renter): ${link}`);
     return {
+        attachments: [{ filename, content: Buffer.from(doc.output('arraybuffer')).toString('base64') }],
         to: booking.renter.email, subject: 'Your final RentFlow rental receipt',
         text: lines.join('\n'), idempotencyKey: `booking-receipt/${booking._id}`
     };
