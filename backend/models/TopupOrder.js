@@ -29,10 +29,11 @@ const topupOrderSchema = new mongoose.Schema(
         },
         purpose: {
             type: String,
-            enum: ['WALLET_TOPUP', 'BOOKING', 'PREMIUM'],
+            enum: ['WALLET_TOPUP', 'BOOKING', 'EXTENSION', 'PREMIUM'],
             default: 'WALLET_TOPUP',
             index: true,
         },
+        extension: mongoose.Schema.Types.ObjectId,
         booking: {
             type: mongoose.Schema.Types.ObjectId,
             ref: 'Booking',

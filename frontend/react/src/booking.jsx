@@ -46,12 +46,16 @@ export function calculateBooking(listing, start, end) {
         desc = `${roundedHours} hour${roundedHours !== 1 ? 's' : ''}`;
     }
 
-    // Pricing Logic (~817-819)
-    const price = parseFloat(listing.price) || 0;
-    const deposit = parseFloat(listing.securityDeposit) || 0;
-    const subtotal = chargedDays * price;
+    // Match the booking API: prorate first, then round the subtotal to paise.
+    const period = String(listing.period || 'day').trim().toLowerCase();
+    const periodDays = { day: 1, week: 7, month: 30 }[period] ?? 1;
+    const pricePaise = Math.round(Number(listing.price || 0) * 100);
+    const depositPaise = Math.round(Number(listing.securityDeposit || 0) * 100);
+    const subtotalPaise = Math.round(chargedDays * pricePaise / periodDays);
+    const subtotal = subtotalPaise / 100;
+    const deposit = depositPaise / 100;
     const platformFee = Math.round(subtotal * 0.02);
-    const total = subtotal + platformFee + deposit;
+    const total = (subtotalPaise + platformFee * 100 + depositPaise) / 100;
 
     return {
         hours: totalHours,
@@ -933,7 +937,7 @@ export default function BookingPage() {
                                         <div className="selected-details">
                                             <h4>{selectedListing.title}</h4>
                                             <p>{selectedListing.category} • {selectedListing.seller?.address || selectedListing.seller?.city || 'Location'}</p>
-                                            <div className="selected-price">₹{selectedListing.price} / day</div>
+                                            <div className="selected-price">₹{selectedListing.price} / {selectedListing.period || 'day'}</div>
                                         </div>
                                     </div>
 
@@ -977,8 +981,6 @@ export default function BookingPage() {
                                                     onClick={() => {
                                                         const availDate = new Date(availabilityConflict.availableFrom);
                                                         setBookingStart(formatForDatetimeLocal(availDate));
-                                                        const nextEnd = new Date(availDate.getTime() + 24 * 60 * 60 * 1000);
-                                                        setBookingEnd(formatForDatetimeLocal(nextEnd));
                                                         setAvailabilityConflict(null);
                                                         setApiError('');
                                                     }}

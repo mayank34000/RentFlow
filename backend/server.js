@@ -60,6 +60,7 @@ app.use(cors({ origin: originCallback, credentials: true }));
 const io = new Server(httpServer, {
     cors: { origin: originCallback, methods: ['GET', 'POST'] }
 });
+app.set('io', io);
 require('./sockets/chatSocket')(io);
 
 // Parse incoming JSON request bodies
@@ -143,8 +144,6 @@ app.use('/api/chat', require('./routes/chat'));
 app.use('/api/notifications', require('./routes/notifications'));
 app.use('/api/auth', authRoutes);
 
-// Admin & Auth routes (from feature/admin)
-app.use('/api/auth', require('./routes/auth'));
 app.use('/api/admin', require('./routes/admin'));
 app.use('/api/feedback', require('./routes/feedback'));
 
