@@ -123,12 +123,17 @@ const applyTheme = (preference) => {
 const POLL_CONVERSATIONS_MS = 15000;
 const POLL_MESSAGES_MS = 8000;
 const EMOJIS = ['😀', '😊', '😂', '😍', '👍', '🙏', '🎉', '❤️', '😅', '🤝', '🏠', '📅'];
-const VISIT_TEMPLATE = "Hi! I'd like to schedule a visit to see this property. Is there a time that works for you?";
+const VISIT_TEMPLATE ="Hi! I'd like to arrange the pickup of the rental item. Please let me know a convenient time and location.";
 
-const getConvId = (conv) => conv?.id || conv?._id;
-const convTitle = (conv) => conv?.title || conv?.listing?.title || conv?.otherUser?.name || 'Conversation';
+const getConvId = (conv) => conv?.id || conv?._id;const convTitle = (conv) => {
+    if (isSupportConv(conv)) {
+        return 'RentFlow Support';
+    }
+    return conv?.otherUser?.name || 'Conversation';
+};
 const previewText = conv => typeof conv.lastMessage === 'string' ? conv.lastMessage : conv.lastMessage?.text || '';
-const convImage = (conv) => conv?.image || conv?.listing?.image || '';
+const convImage = (conv) =>
+    conv?.otherUser?.avatar || '';
 const isSupportConv = (conv) => conv?.type === 'support' || conv?.kind === 'support';
 
 const formatClock = (value) => {
@@ -169,17 +174,21 @@ const formatMonthYear = (value) => {
     return date.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
 };
 
-const formatRent = (price) => {
+const formatRent = (price, period = 'day') => {
     const amount = Number(price);
-    return Number.isFinite(amount) && price !== '' && price != null
-        ? `₹ ${amount.toLocaleString('en-IN')} / month`
+
+    return Number.isFinite(amount) &&
+        price !== '' &&
+        price != null
+        ? `₹ ${amount.toLocaleString('en-IN')} / ${period}`
         : '';
 };
 
 const roleLabel = (role) => {
-    if (role === 'owner') return 'Property Owner';
+    if (role === 'lender') return 'Lender';
+    if (role === 'renter') return 'Renter';
     if (role === 'admin') return 'Support';
-    return 'Tenant';
+    return 'Participant';
 };
 
 /* ---------- Notifications helpers ---------- */
@@ -247,6 +256,405 @@ const toFormValues = (user) => ({
     address: user?.address || '',
 });
 
+const PickupArrangements = ({ booking, user }) => {
+    const bookingId = booking?._id || booking?.id;
+    const myId = String(user?._id || user?.id || '');
+    const [pickup, setPickup] = useState(null);
+    const [place, setPlace] = useState('');
+    const [time, setTime] = useState('');
+    const [loading, setLoading] = useState(true);
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState('');
+    const [success, setSuccess] = useState('');
+    const [needsRefresh, setNeedsRefresh] = useState(false);
+
+    const loadPickup = async () => {
+        if (!bookingId) return;
+
+        setLoading(true);
+        setError('');
+        setSuccess('');
+
+        try {
+            const response = await apiRequest(
+                `/api/bookings/${bookingId}/pickup`
+            );
+
+            setPickup(response.data.data);
+            setNeedsRefresh(false);
+        } catch (err) {
+            setError(
+                err.message || 'Unable to load pickup arrangements.'
+            );
+        } finally {
+            setLoading(false);
+        }
+    };
+    useEffect(() => {
+        loadPickup();
+    }, [bookingId]);
+
+    const updatePickup = async (action) => {
+        if (!pickup || saving || needsRefresh) return;
+
+        setError('');
+        setSuccess('');
+
+        const payload = {
+            action,
+            revision: pickup.revision
+        };
+
+        if (action === 'propose') {
+            if (!place.trim() || !time) {
+                setError('Please enter a pickup location and time.');
+                return;
+            }
+
+            const pickupDate = new Date(time);
+
+            if (
+                Number.isNaN(pickupDate.getTime()) ||
+                pickupDate.getTime() <= Date.now()
+            ) {
+                setError('Please select a future pickup time.');
+                return;
+            }
+
+            if (
+                booking.endDate &&
+                pickupDate >= new Date(booking.endDate)
+            ) {
+                setError('Pickup must be before the rental ends.');
+                return;
+            }
+
+            payload.place = place.trim();
+            payload.time = pickupDate.toISOString();
+        }
+
+        setSaving(true);
+
+        try {
+            const response = await apiRequest(
+                `/api/bookings/${bookingId}/pickup`,
+                {
+                    method: 'PATCH',
+                    body: payload
+                }
+            );
+
+            setPickup(response.data.data);
+
+            if (action === 'propose') {
+                setSuccess('Pickup proposal sent successfully.');
+                setPlace('');
+                setTime('');
+            } else if (action === 'confirm') {
+                setSuccess('Pickup confirmed successfully.');
+            } else {
+                setSuccess('Pickup proposal declined.');
+            }
+
+        } catch (err) {
+            if (err.status === 409) {
+                setNeedsRefresh(true);
+                setError(
+                    `${err.message || 'Pickup arrangements changed.'} Please refresh before trying again.`
+                );
+            } else {
+                setError(
+                    err.message || 'Unable to update pickup.'
+                );
+            }
+        } finally {
+            setSaving(false);
+        }
+    };
+    const formatPickupTime = (value) => {
+        if (!value) return 'Not scheduled';
+
+        const date = new Date(value);
+
+        if (Number.isNaN(date.getTime())) {
+            return 'Not scheduled';
+        }
+        return date.toLocaleString('en-IN', {
+            day: 'numeric',
+            month: 'short',
+            year: 'numeric',
+            hour: 'numeric',
+            minute: '2-digit'
+        });
+    };
+    const pending = pickup?.pending;
+    const confirmed = pickup?.confirmed;
+
+    const proposedByMe =
+        String(pending?.proposedBy?._id ||
+            pending?.proposedBy || '') === myId;
+    const canRespond = pending && !proposedByMe;
+    const now = Date.now();
+    const expiredApproval =
+        booking?.status === 'Approved' &&
+        booking?.paymentStatus !== 'PAID' &&
+        (
+            new Date(booking.startDate).getTime() <= now ||
+            (
+                booking.paymentDueAt &&
+                new Date(booking.paymentDueAt).getTime() <= now
+            )
+        );
+    const planningOpen =
+        ['Approved', 'Active'].includes(booking?.status) &&
+        new Date(booking?.endDate).getTime() > now &&
+        !expiredApproval;
+        console.log('PICKUP DEBUG:', {
+    status: booking?.status,
+    paymentStatus: booking?.paymentStatus,
+    startDate: booking?.startDate,
+    endDate: booking?.endDate,
+    paymentDueAt: booking?.paymentDueAt,
+    expiredApproval,
+    planningOpen,
+    pickup
+});
+
+    const disabled =
+        saving || loading || needsRefresh || !pickup;
+
+    if (!bookingId) return null;
+
+    return (
+        <section
+            className="rf-pickup-section"
+            id="rf-pickup-arrangements"
+        >
+            <hr className="rf-detail-rule" />
+
+            <div className="rf-pickup-heading">
+                <h4 className="rf-detail-heading">
+                    Pickup Arrangements
+                </h4>
+
+                <button
+                    type="button"
+                    className="rf-quick-btn"
+                    onClick={loadPickup}
+                    disabled={loading || saving}
+                >
+                    Refresh
+                </button>
+            </div>
+
+            {loading && (
+                <p className="rf-pickup-muted">
+                    Loading pickup arrangements...
+                </p>
+            )}
+
+            {error && (
+                <p className="rf-pickup-error" role="alert">
+                    {error}
+                </p>
+            )}
+
+            {success && (
+                <p className="rf-pickup-success" role="status">
+                    {success}
+                </p>
+            )}
+
+            {confirmed && (
+                <div className="rf-pickup-card">
+                    <strong className="rf-pickup-success">
+                        Confirmed Pickup
+                    </strong>
+
+                    <small>Pickup Location</small>
+                    <span>{confirmed.place}</span>
+
+                    <small>Pickup Time</small>
+                    <span>
+                        {formatPickupTime(confirmed.time)}
+                    </span>
+                </div>
+            )}
+
+            {pending && (
+                <div className="rf-pickup-card">
+                    <strong className="rf-pickup-pending">
+                        Pending Confirmation
+                    </strong>
+
+                    <small>Proposed Location</small>
+                    <span>{pending.place}</span>
+
+                    <small>Proposed Time</small>
+                    <span>
+                        {formatPickupTime(pending.time)}
+                    </span>
+
+                    <small>Proposed By</small>
+                    <span>
+                        {proposedByMe
+                            ? 'You'
+                            : 'Other participant'}
+                    </span>
+
+                    {proposedByMe && (
+                        <p className="rf-pickup-muted">
+                            Waiting for the other participant
+                            to respond.
+                        </p>
+                    )}
+
+                    {canRespond && planningOpen && (
+                        <div className="rf-pickup-actions">
+                            <button
+                                type="button"
+                                className="rf-pickup-confirm"
+                                disabled={disabled}
+                                onClick={() =>
+                                    updatePickup('confirm')
+                                }
+                            >
+                                Confirm
+                            </button>
+
+                            <button
+                                type="button"
+                                className="rf-pickup-decline"
+                                disabled={disabled}
+                                onClick={() =>
+                                    updatePickup('decline')
+                                }
+                            >
+                                Decline
+                            </button>
+                        </div>
+                    )}
+                </div>
+            )}
+
+            {!loading && pickup && !pending && !confirmed && (
+                <p className="rf-pickup-muted">
+                    No pickup arrangements yet.
+                </p>
+            )}
+
+            {!planningOpen && (
+    <div className="rf-pickup-card">
+        <p className="rf-pickup-error">
+            Pickup planning is currently unavailable.
+        </p>
+
+        <small>Booking Status</small>
+        <strong>
+            {booking?.status || 'Missing'}
+        </strong>
+
+        <small>Payment Status</small>
+        <strong>
+            {booking?.paymentStatus || 'Missing'}
+        </strong>
+
+        <small>Rental Start Date</small>
+        <span>
+            {formatPickupTime(booking?.startDate)}
+        </span>
+
+        <small>Rental End Date</small>
+        <span>
+            {formatPickupTime(booking?.endDate)}
+        </span>
+
+        <small>Payment Deadline</small>
+        <span>
+            {formatPickupTime(booking?.paymentDueAt)}
+        </span>
+
+        <small>Reason</small>
+        <span>
+            {!['Approved', 'Active'].includes(booking?.status)
+                ? 'Booking status does not allow pickup planning.'
+                : !booking?.endDate
+                ? 'Rental end date is missing.'
+                : !(new Date(booking.endDate).getTime() > now)
+                ? 'Rental period has ended or the date is invalid.'
+                : expiredApproval
+                ? 'Booking approval or payment deadline has expired.'
+                : 'Unknown reason.'}
+        </span>
+    </div>
+)}
+
+            {planningOpen && pickup && (
+                <div className="rf-pickup-form">
+                    <strong>
+                        {pending || confirmed
+                            ? 'Send Counterproposal'
+                            : 'Propose Pickup'}
+                    </strong>
+
+                    <label>
+                        Pickup Location
+                        <input
+                            type="text"
+                            value={place}
+                            maxLength={200}
+                            placeholder="Enter pickup location"
+                            onChange={(e) =>
+                                setPlace(e.target.value)
+                            }
+                            disabled={disabled}
+                        />
+                    </label>
+
+                    <label>
+                        Pickup Date and Time
+                        <input
+                            type="datetime-local"
+                            value={time}
+                            onChange={(e) =>
+                                setTime(e.target.value)
+                            }
+                            disabled={disabled}
+                        />
+                    </label>
+
+                    <button
+                        type="button"
+                        className="rf-pickup-submit"
+                        disabled={disabled}
+                        onClick={() =>
+                            updatePickup('propose')
+                        }
+                    >
+                        {saving
+                            ? 'Saving...'
+                            : pending || confirmed
+                                ? 'Send Counterproposal'
+                                : 'Send Pickup Proposal'}
+                    </button>
+                </div>
+            )}
+            <hr className="rf-detail-rule" />
+
+            <h4 className="rf-detail-heading">
+                Return Reminder
+            </h4>
+
+            <div className="rf-pickup-card">
+                <small>Return the item by</small>
+
+                <strong>
+                    {formatPickupTime(booking.endDate)}
+                </strong>
+            </div>
+        </section>
+    );
+};
 const Profile = () => {
     const navigate = useNavigate();
     const location = useLocation();
@@ -298,6 +706,7 @@ const Profile = () => {
     const { draft, setDraft, sendDraft, sending, sendError } = useMessageDraft(activeId);
     const [emojiOpen, setEmojiOpen] = useState(false);
     const [chatMenuOpen, setChatMenuOpen] = useState(false);
+    const [pickupOpen, setPickupOpen] = useState(false);
     const [reportOpen, setReportOpen] = useState(false);
     const [reportReason, setReportReason] = useState('');
     const [reporting, setReporting] = useState(false);
@@ -369,14 +778,40 @@ const Profile = () => {
 
                 addMessages(activeId, list);
 
-                if (initial) {
-                    apiRequest(`/api/chat/conversations/${activeId}/read`, { method: 'PUT' })
-                        .catch(() => {});
+                const myId = user?.id ?? user?._id;
 
-                    setConversations((prev) =>
-                        prev.map((c) => (getConvId(c) === activeId ? { ...c, unreadCount: 0 } : c))
-                    );
-                }
+const hasUnreadMessages = list.some((msg) => {
+    const senderId =
+        msg.sender?._id ?? msg.sender?.id ?? msg.sender;
+
+    return (
+        String(senderId) !== String(myId) &&
+        !msg.readAt
+    );
+});
+
+if (initial || hasUnreadMessages) {
+    try {
+        await apiRequest(
+            `/api/chat/conversations/${activeId}/read`,
+            { method: 'PUT' }
+        );
+
+        if (cancelled) return;
+
+        setConversations((prev) =>
+            prev.map((c) =>
+                getConvId(c) === activeId
+                    ? { ...c, unreadCount: 0 }
+                    : c
+            )
+        );
+    } catch (err) {
+        console.error('Unable to mark conversation as read:', err);
+    }
+}
+
+
             } catch (err) {
                 if (!cancelled && initial) {
                     setChatNotice({ type: 'error', text: err.message || 'Unable to load messages.' });
@@ -874,11 +1309,12 @@ const Profile = () => {
     };
 
     const selectConversation = (id) => {
-        setActiveId(id);
-        setChatOpen(true);
-        setChatMenuOpen(false);
-        setEmojiOpen(false);
-    };
+    setActiveId(id);
+    setChatOpen(true);
+    setChatMenuOpen(false);
+    setEmojiOpen(false);
+    setPickupOpen(false);
+};
 
     const isMineMessage = (msg) => {
         if (typeof msg.isMine === 'boolean') return msg.isMine;
@@ -928,19 +1364,34 @@ const Profile = () => {
     };
 
     const handleScheduleVisit = () => {
-        setDraft(draft || VISIT_TEMPLATE);
-        setChatOpen(true);
-        setTimeout(() => composerRef.current?.focus(), 0);
-    };
+    const conv = conversations.find(
+        (c) => getConvId(c) === activeId
+    );
 
+    if (conv?.booking?._id || conv?.booking?.id) {
+        setPickupOpen(prev => !prev);
+        return;
+    }
+
+    setDraft(draft || VISIT_TEMPLATE);
+    setChatOpen(true);
+
+    setTimeout(() => {
+        composerRef.current?.focus();
+    }, 0);
+};
     const handleViewListing = () => {
-        const conv = conversations.find((c) => getConvId(c) === activeId);
-        const listingId = conv?.listing?.id || conv?.listing?._id;
+    const conv = conversations.find(
+        (c) => getConvId(c) === activeId
+    );
+    const listingId =
+        conv?.listing?._id ||
+        conv?.listing?.id;
 
-        // TODO: adjust to your listing details route
-        if (listingId) navigate(`/listings/${listingId}`);
-    };
-
+    if (listingId) {
+        navigate(`/booking?listingId=${listingId}`);
+    }
+};
     const openReportDialog = () => {
         setChatMenuOpen(false);
         setReportReason('');
@@ -1003,7 +1454,7 @@ const Profile = () => {
     const messageIsError = message && !message.toLowerCase().includes('success');
 
     const pageHeading = isMessages
-        ? { title: 'Messages', subtitle: 'Chat with property owners, tenants, and support.' }
+        ? { title: 'Messages', subtitle: 'Chat with renters, lenders, and support.' }
         : isSettings
             ? { title: 'Settings', subtitle: 'Manage your account settings and preferences.' }
             : { title: 'My Profile', subtitle: 'View and manage your account information.' };
@@ -1035,7 +1486,36 @@ const Profile = () => {
         const support = isSupportConv(activeConv);
         const other = activeConv?.otherUser || {};
         const listing = activeConv?.listing || null;
-        const rent = formatRent(listing?.price ?? listing?.rent);
+        const rent = formatRent(
+    listing?.price ?? listing?.rent,
+    listing?.period
+);
+
+const booking = activeConv?.booking;
+
+const formatRentalDate = (value) => {
+    if (!value) return 'Not available';
+
+    const date = new Date(value);
+
+    if (Number.isNaN(date.getTime())) {
+        return 'Not available';
+    }
+
+    return date.toLocaleDateString('en-IN', {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric'
+    });
+};
+
+const formatAmount = (value) => {
+    if (value == null || !Number.isFinite(Number(value))) {
+        return 'Not available';
+    }
+
+    return `₹ ${Number(value).toLocaleString('en-IN')}`;
+};
 
         const renderAvatar = (conv, className) => {
             if (isSupportConv(conv)) {
@@ -1326,6 +1806,127 @@ const Profile = () => {
                                 </>
                             )}
 
+
+{!support && booking && (
+    <>
+        <h4 className="rf-detail-heading">
+            Rental Information
+        </h4>
+
+        <ul className="rf-detail-list">
+
+            <li>
+                <span>
+                    <small>Rental Item</small>
+                    {activeConv.rentalSummary?.itemTitle ||
+                        listing?.title ||
+                        'Item unavailable'}
+                </span>
+            </li>
+
+            {listing?.category && (
+                <li>
+                    <span>
+                        <small>Category</small>
+                        {listing.category}
+                    </span>
+                </li>
+            )}
+
+            {listing?.condition && (
+                <li>
+                    <span>
+                        <small>Item Condition</small>
+                        {listing.conditionLabel ||
+                            listing.condition.replace(/-/g, ' ')}
+                    </span>
+                </li>
+            )}
+
+            <li>
+                <span>
+                    <small>Rental Start Date</small>
+                    {formatRentalDate(booking.startDate)}
+                </span>
+            </li>
+
+            <li>
+                <span>
+                    <small>Return Date</small>
+                    {formatRentalDate(booking.endDate)}
+                </span>
+            </li>
+
+            <li>
+                <span>
+                    <small>Rental Duration</small>
+                    {booking.totalDays != null
+                        ? `${booking.totalDays} days`
+                        : 'Not available'}
+                </span>
+            </li>
+
+            <li>
+                <span>
+                    <small>Booked Daily Rate</small>
+                    {formatAmount(booking.pricePerDay)}
+                </span>
+            </li>
+
+            <li>
+                <span>
+                    <small>Security Deposit</small>
+                    {formatAmount(booking.securityDeposit)}
+                </span>
+            </li>
+
+            <li>
+                <span>
+                    <small>Total Booking Amount</small>
+                    {formatAmount(booking.total)}
+                </span>
+            </li>
+
+            <li>
+                <span>
+                    <small>Booking Status</small>
+                    <strong>
+                        {booking.status || 'Not available'}
+                    </strong>
+                </span>
+            </li>
+
+            <li>
+                <span>
+                    <small>Payment Status</small>
+                    {booking.paymentStatus || 'Not available'}
+                </span>
+            </li>
+
+        </ul>
+
+        {listing?.description && (
+            <>
+                <h4 className="rf-detail-heading">
+                    Item Description
+                </h4>
+
+                <p style={{
+                    fontSize: '13px',
+                    lineHeight: '1.6',
+                    opacity: 0.8,
+                    overflowWrap: 'anywhere'
+                }}>
+                    {listing.description}
+                </p>
+            </>
+        )}
+
+        <hr className="rf-detail-rule" />
+    </>
+)}
+
+
                             <h4 className="rf-detail-heading">Conversation Details</h4>
                             <ul className="rf-detail-list">
                                 <li>
@@ -1365,13 +1966,24 @@ const Profile = () => {
                             </ul>
 
                             {!support && (
-                                <>
-                                    <hr className="rf-detail-rule" />
-                                    <h4 className="rf-detail-heading">Quick Actions</h4>
+    <>
+        {booking && pickupOpen && (
+    <PickupArrangements
+        key={booking._id || booking.id}
+        booking={booking}
+        user={user}
+    />
+)}
+
+        <hr className="rf-detail-rule" />
+
+        <h4 className="rf-detail-heading">
+            Quick Actions
+        </h4>
                                     <div className="rf-quick-actions">
                                         <button type="button" className="rf-quick-btn" onClick={handleScheduleVisit}>
                                             {icons.bookings}
-                                            Schedule Visit
+                                            {pickupOpen ? 'Close Pickup' : 'Discuss Pickup'}
                                         </button>
                                         <button type="button" className="rf-quick-btn rf-quick-btn--danger" onClick={openReportDialog}>
                                             {icons.flag}

@@ -2377,3 +2377,163 @@
 :root[data-theme="dark"] .rf-notif-body span,
 :root[data-theme="dark"] .rf-notif-body time { color: #93a0b2; }
 :root[data-theme="dark"] .rf-notif-viewall { background: rgba(255, 118, 47, 0.14); }
+
+
+/* =========================================
+   Pickup Arrangements
+========================================= */
+
+.rf-pickup-section {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+}
+
+.rf-pickup-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.rf-pickup-heading .rf-detail-heading {
+    margin: 0;
+}
+
+.rf-pickup-heading .rf-quick-btn {
+    flex: 0 0 auto;
+    padding: 7px 12px;
+    font-size: 12px;
+}
+
+.rf-pickup-card {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 14px;
+    border: 1px solid rgba(128, 128, 128, 0.22);
+    background: rgba(128, 128, 128, 0.06);
+    border-radius: 10px;
+    overflow-wrap: anywhere;
+}
+
+.rf-pickup-card small {
+    font-size: 12px;
+    opacity: 0.65;
+    margin-top: 5px;
+}
+
+.rf-pickup-card span {
+    font-size: 14px;
+    font-weight: 500;
+}
+
+.rf-pickup-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: 5px;
+}
+
+.rf-pickup-form label {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 13px;
+    font-weight: 500;
+}
+
+.rf-pickup-form input {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 11px;
+    border: 1px solid rgba(128, 128, 128, 0.3);
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font-family: inherit;
+    font-size: 13px;
+    outline: none;
+}
+
+.rf-pickup-form input:focus {
+    border-color: #ff792c;
+}
+
+[data-theme="dark"] .rf-pickup-form input {
+    color-scheme: dark;
+}
+
+.rf-pickup-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+.rf-pickup-submit,
+.rf-pickup-confirm,
+.rf-pickup-decline {
+    padding: 11px 14px;
+    border-radius: 8px;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.2s;
+}
+
+.rf-pickup-submit {
+    width: 100%;
+    background: #ff792c;
+    border: 1px solid #ff792c;
+    color: #ffffff;
+}
+
+.rf-pickup-confirm {
+    flex: 1;
+    background: transparent;
+    color: #22c55e;
+    border: 1px solid #22c55e;
+}
+
+.rf-pickup-decline {
+    flex: 1;
+    background: transparent;
+    color: #ef4444;
+    border: 1px solid #ef4444;
+}
+
+.rf-pickup-section button:hover:not(:disabled) {
+    opacity: 0.85;
+}
+
+.rf-pickup-section button:disabled,
+.rf-pickup-section input:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.rf-pickup-muted {
+    font-size: 12px;
+    line-height: 1.6;
+    opacity: 0.7;
+    margin: 0;
+}
+
+.rf-pickup-error {
+    color: #ef4444;
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+.rf-pickup-success {
+    color: #22c55e;
+    font-size: 13px;
+}
+
+.rf-pickup-pending {
+    color: #ff792c;
+    font-size: 13px;
+}

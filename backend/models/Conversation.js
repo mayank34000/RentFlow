@@ -35,7 +35,14 @@ const conversationSchema = new mongoose.Schema(
         lastMessageAt: {
             type: Date,
             default: null
-        }
+        },
+        archivedBy: {
+            type: [{
+                type: mongoose.Schema.Types.ObjectId,
+                ref: 'User'
+            }],
+    default: []
+}
     },
     { timestamps: true }
 );
