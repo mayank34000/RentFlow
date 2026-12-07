@@ -2,6 +2,7 @@ import React from 'react';
 import AdminDashboard from './AdminDashboard';
 import Analytics from './Analytics';
 import Feedback from './Feedback';
+import Reports from './Reports';
 import GiveFeedback from './GiveFeedback';
 import ContactUs from './contactus';
 import BookingHistory from './booking-history';
@@ -37,6 +38,7 @@ const routes = [
   // ==========================================
   { path: '/admin-dashboard', element: <AdminDashboard />, owner: 'Mayank', title: 'Admin Dashboard' },
   { path: '/analytics', element: <Analytics />, owner: 'Mayank', title: 'Analytics' },
+  { path: '/reports', element: <Reports />, owner: 'Mayank', title: 'Reports' },
   { path: '/feedback', element: <Feedback />, owner: 'Mayank', title: 'Feedback' },
   { path: '/give-feedback', element: <GiveFeedback />, owner: 'Mayank', title: 'Give Feedback' },
 

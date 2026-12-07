@@ -3,6 +3,7 @@
 const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');
 
+const User = require('../models/User');
 const Conversation = require('../models/Conversation');
 const Message = require('../models/Message');
 const saveChatMessage = require('../utils/saveChatMessage');
@@ -30,18 +31,18 @@ module.exports = function (io) {
                 process.env.JWT_SECRET
             );
 
-            if (!decoded.userId) {
+            const userId = decoded.userId || decoded.id || decoded._id;
+
+            if (typeof userId !== 'string') {
                 return next(new Error('Invalid authentication token'));
             }
 
-            if (!mongoose.Types.ObjectId.isValid(decoded.userId)) {
+            if (!mongoose.Types.ObjectId.isValid(userId)) {
                 return next(new Error('Invalid authentication token'));
             }
 
-            // Keep compatibility with the existing chat code.
             socket.user = {
-                _id: String(decoded.userId),
-                role: decoded.role || 'user'
+                _id: userId
             };
 
             next();
@@ -128,6 +129,34 @@ module.exports = function (io) {
         const userId = socket.user._id;
 
         socket.join(`user:${userId}`);
+
+        socket.on('join_admin_reports', async (payload, callback) => {
+            const cb = typeof callback === 'function'
+                ? callback
+                : typeof payload === 'function'
+                    ? payload
+                    : () => {};
+
+            try {
+                if (mongoose.connection.readyState !== 1) {
+                    return cb({ success: false, message: 'Unable to authorize admin subscription.' });
+                }
+
+                const user = await User.findById(socket.user._id)
+                    .select('role')
+                    .lean()
+                    .exec();
+
+                if (!user || user.role !== 'admin' || !socket.connected) {
+                    return cb({ success: false, message: 'Unauthorized.' });
+                }
+
+                await socket.join('admin:reports');
+                return cb({ success: true });
+            } catch (_) {
+                return cb({ success: false, message: 'Unable to authorize admin subscription.' });
+            }
+        });
 
         // Track user's active socket connections
         if (!presenceMap.has(userId)) {
