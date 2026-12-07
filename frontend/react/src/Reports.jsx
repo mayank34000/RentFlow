@@ -291,8 +291,9 @@ export default function Reports() {
 
     let active = true;
     const socket = io(API_URL || window.location.origin, { auth: { token } });
+    let hasConnectedOnce = socket.connected;
 
-    const subscribeToReports = () => {
+    const subscribeToReports = (refreshAfterJoin = false) => {
       if (!active) return;
       setSocketError(null);
       socket.timeout(5000).emit('join_admin_reports', {}, (error, response) => {
@@ -302,7 +303,16 @@ export default function Reports() {
           return;
         }
         setSocketError(null);
+        if (refreshAfterJoin) {
+          loadReportsRef.current?.({ showSpinner: false });
+        }
       });
+    };
+
+    const handleConnect = () => {
+      const refreshAfterJoin = hasConnectedOnce;
+      hasConnectedOnce = true;
+      subscribeToReports(refreshAfterJoin);
     };
 
     const handleConnectError = error => {
@@ -322,7 +332,7 @@ export default function Reports() {
       loadReportsRef.current?.({ showSpinner: false });
     };
 
-    socket.on('connect', subscribeToReports);
+    socket.on('connect', handleConnect);
     socket.on('connect_error', handleConnectError);
     socket.on('disconnect', handleDisconnect);
     socket.on('chat_report_created', handleReportCreated);
@@ -330,7 +340,7 @@ export default function Reports() {
 
     return () => {
       active = false;
-      socket.off('connect', subscribeToReports);
+      socket.off('connect', handleConnect);
       socket.off('connect_error', handleConnectError);
       socket.off('disconnect', handleDisconnect);
       socket.off('chat_report_created', handleReportCreated);
