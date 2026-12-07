@@ -62,6 +62,7 @@ const io = new Server(httpServer, {
 });
 app.set('io', io);
 require('./sockets/chatSocket')(io);
+require('./controllers/notificationController').setIo(io);
 
 // Parse incoming JSON request bodies
 app.use(express.json());

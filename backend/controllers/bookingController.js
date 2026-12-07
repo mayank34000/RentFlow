@@ -7,10 +7,39 @@ const Booking = require('../models/Booking');
 const Wallet = require('../models/Wallet');
 const WalletLedger = require('../models/WalletLedger');
 const TopupOrder = require('../models/TopupOrder');
+const User = require('../models/User');
 const { getOrCreateWallet, getRazorpayClient } = require('./walletController');
 const { validatePaymentVerification } = require('razorpay/dist/utils/razorpay-utils');
 const { bookingLink, sendReceiptEmail } = require('../utils/emailService');
 const { buildReceipt } = require('../utils/receiptEmail');
+const { createNotification } = require('./notificationController');
+
+async function bookingNotifInfo(booking) {
+    try {
+        const Listing = getListingModel();
+        let itemTitle = booking.listing?.title;
+        if (!itemTitle && Listing && booking.listing) {
+            const doc = await Listing.findById(booking.listing).select('title').lean();
+            itemTitle = doc?.title;
+        }
+        const [renterDoc, lenderDoc] = await Promise.all([
+            booking.renter?.name || booking.renter?.username
+                ? booking.renter
+                : User.findById(booking.renter).select('name username').lean(),
+            booking.lender?.name || booking.lender?.username
+                ? booking.lender
+                : User.findById(booking.lender).select('name username').lean(),
+        ]);
+        return {
+            item: itemTitle || 'your item',
+            renterName: renterDoc?.name || renterDoc?.username || 'A renter',
+            lenderName: lenderDoc?.name || lenderDoc?.username || 'The lender',
+        };
+    } catch (err) {
+        console.error('[Notifications] bookingNotifInfo error:', err);
+        return { item: 'your item', renterName: 'A renter', lenderName: 'The lender' };
+    }
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -251,6 +280,21 @@ async function applyLifecycleTransitions(bookingDocs) {
                 );
                 if (claimed) {
                     doc.status = 'Expired';
+                    try {
+                        const { item } = await bookingNotifInfo(doc);
+                        await createNotification({
+                            userId: doc.renter?._id || doc.renter,
+                            type: 'booking_expired',
+                            title: 'Booking expired',
+                            text: `Your booking request for ${item} has expired.`,
+                            link: '/booking-history',
+                            booking: doc._id,
+                            listing: doc.listing?._id || doc.listing,
+                            dedupeKey: `expired:${doc._id}`,
+                        });
+                    } catch (notifErr) {
+                        console.error('[Notifications] Pending expire notify error:', notifErr);
+                    }
                 }
             }
         }
@@ -271,6 +315,21 @@ async function applyLifecycleTransitions(bookingDocs) {
                     );
                     if (claimed) {
                         doc.status = 'Expired';
+                        try {
+                            const { item } = await bookingNotifInfo(doc);
+                            await createNotification({
+                                userId: doc.renter?._id || doc.renter,
+                                type: 'booking_expired',
+                                title: 'Booking expired',
+                                text: `Your approved booking for ${item} expired before payment was completed.`,
+                                link: '/booking-history',
+                                booking: doc._id,
+                                listing: doc.listing?._id || doc.listing,
+                                dedupeKey: `expired:${doc._id}`,
+                            });
+                        } catch (notifErr) {
+                            console.error('[Notifications] Approved expire notify error:', notifErr);
+                        }
                     }
                 }
             } else {
@@ -311,12 +370,140 @@ async function applyLifecycleTransitions(bookingDocs) {
     }
 }
 
+async function sendRentalReminders(now = new Date()) {
+    try {
+        const threeDaysAhead = new Date(now.getTime() + 3 * 86400000);
+        const sevenDaysAgo = new Date(now.getTime() - 7 * 86400000);
+        const sixHoursAhead = new Date(now.getTime() + 6 * 3600000);
+
+        // 1. Ending soon (Active or Overdue with endDate in (now, now + 3d])
+        const endingSoon = await Booking.find({
+            status: { $in: ['Active', 'Overdue'] },
+            endDate: { $gt: now, $lte: threeDaysAhead },
+        }).select('_id renter lender listing endDate').lean();
+
+        for (const b of endingSoon) {
+            const daysLeft = Math.min(3, Math.max(1, Math.ceil((new Date(b.endDate) - now) / 86400000)));
+            const { item } = await bookingNotifInfo(b);
+            await createNotification({
+                userId: b.renter,
+                type: 'rental_ending',
+                title: 'Rental ending soon',
+                text: `${item} is due back in ${daysLeft} day(s)`,
+                link: '/booking-history',
+                booking: b._id,
+                listing: b.listing,
+                dedupeKey: `ending:${b._id}:${daysLeft}`,
+            });
+        }
+
+        // 2. Ended (endDate in (now - 7d, now])
+        const ended = await Booking.find({
+            status: { $in: ['Active', 'Completed', 'Returned', 'Overdue'] },
+            endDate: { $gt: sevenDaysAgo, $lte: now },
+        }).select('_id renter lender listing endDate').lean();
+
+        for (const b of ended) {
+            const { item } = await bookingNotifInfo(b);
+            await createNotification({
+                userId: b.renter,
+                type: 'rental_ended',
+                title: 'Rental ended',
+                text: `Rental ended, please return ${item}`,
+                link: '/booking-history',
+                booking: b._id,
+                listing: b.listing,
+                dedupeKey: `ended:${b._id}:renter`,
+            });
+            await createNotification({
+                userId: b.lender,
+                type: 'rental_ended',
+                title: 'Rental ended',
+                text: `Rental period for ${item} has ended`,
+                link: '/booking-history',
+                booking: b._id,
+                listing: b.listing,
+                dedupeKey: `ended:${b._id}:lender`,
+            });
+        }
+
+        // 3. Payment reminder (Approved & unpaid with paymentDueAt within 6 hours)
+        const payDue = await Booking.find({
+            status: 'Approved',
+            paymentStatus: { $ne: 'PAID' },
+            paymentDueAt: { $gt: now, $lte: sixHoursAhead },
+        }).select('_id renter lender listing paymentDueAt').lean();
+
+        for (const b of payDue) {
+            const { item } = await bookingNotifInfo(b);
+            await createNotification({
+                userId: b.renter,
+                type: 'payment_reminder',
+                title: 'Payment reminder',
+                text: `Complete payment for ${item} before ${formatHumanDateTime(b.paymentDueAt)} to confirm your booking.`,
+                link: '/booking-history',
+                booking: b._id,
+                listing: b.listing,
+                dedupeKey: `payDue:${b._id}`,
+            });
+        }
+    } catch (err) {
+        console.error('[Notifications] sendRentalReminders error:', err);
+    }
+}
+
+async function sendPremiumReminders(now = new Date()) {
+    try {
+        const sevenDaysAhead = new Date(now.getTime() + 7 * 86400000);
+        const sevenDaysAgo = new Date(now.getTime() - 7 * 86400000);
+
+        const expiringUsers = await User.find({
+            premiumUntil: { $gt: now, $lte: sevenDaysAhead },
+        }).select('_id premiumUntil').lean();
+
+        for (const u of expiringUsers) {
+            const expiry = new Date(u.premiumUntil);
+            const daysLeft = Math.ceil((expiry - now) / 86400000);
+            if (![7, 3, 1].includes(daysLeft)) continue;
+            const expiryISO = expiry.toISOString();
+            await createNotification({
+                userId: u._id,
+                type: 'premium_expiring',
+                title: 'Premium expiring soon',
+                text: `Your premium plan expires in ${daysLeft} day(s). Renew now to keep your benefits.`,
+                link: '/premium',
+                dedupeKey: `premium_exp:${u._id}:${expiryISO}:${daysLeft}`,
+            });
+        }
+
+        const expiredUsers = await User.find({
+            premiumUntil: { $gt: sevenDaysAgo, $lte: now },
+        }).select('_id premiumUntil').lean();
+
+        for (const u of expiredUsers) {
+            const expiryISO = new Date(u.premiumUntil).toISOString();
+            await createNotification({
+                userId: u._id,
+                type: 'premium_expired',
+                title: 'Premium expired',
+                text: 'Your premium plan has expired. Renew to get your benefits back.',
+                link: '/premium',
+                dedupeKey: `premium_expired:${u._id}:${expiryISO}`,
+            });
+        }
+    } catch (err) {
+        console.error('[Notifications] sendPremiumReminders error:', err);
+    }
+}
+
 /**
  * Periodic hygiene check running every 15 minutes via standard setInterval (in-syllabus).
  */
 async function runLifecycleHygiene() {
     try {
         if (mongoose.connection.readyState !== 1) return;
+        await sendRentalReminders();
+        await sendPremiumReminders();
         const candidates = await Booking.find({
             status: { $in: ['Pending', 'Approved', 'Active', 'Returned'] }
         });
@@ -355,6 +542,10 @@ async function runLifecycleHygiene() {
 }
 
 exports.deliverReceiptEmail = deliverReceiptEmail;
+exports._sendRentalReminders = sendRentalReminders;
+exports._sendPremiumReminders = sendPremiumReminders;
+exports._runLifecycleHygiene = runLifecycleHygiene;
+exports._applyLifecycleTransitions = applyLifecycleTransitions;
 
 // 15-minute background timer (in-syllabus standard Node.js setInterval)
 const HYGIENE_INTERVAL_MS = 15 * 60 * 1000;
@@ -592,6 +783,22 @@ exports.createBooking = async (req, res) => {
             return res.status(409).json({ success: false, message: 'Those dates are no longer available.' });
         }
 
+        try {
+            const { item, renterName } = await bookingNotifInfo(savedBooking);
+            await createNotification({
+                userId: savedBooking.lender,
+                type: 'booking_request',
+                title: 'New booking request',
+                text: `${renterName} requested to rent ${item}.`,
+                link: '/booking-history',
+                booking: savedBooking._id,
+                listing: savedBooking.listing,
+                dedupeKey: `request:${savedBooking._id}`,
+            });
+        } catch (notifErr) {
+            console.error('[Notifications] createBooking notify error:', notifErr);
+        }
+
         res.status(201).json({
             success: true,
             data: savedBooking
@@ -708,25 +915,51 @@ exports.checkAvailability = async (req, res) => {
 const costEntryTypes = ['RENTAL_HOLD', 'DEPOSIT_HOLD', 'RENTAL_RELEASE', 'DEPOSIT_RELEASE',
     'RENTAL_SETTLE', 'DEPOSIT_DEDUCTION'];
 
-function bookingCosts(booking, amounts) {
+function fallbackBookingAmounts(booking) {
+    const days = Math.max(1, Number(booking.totalDays) || 1);
+    const baseRupees = booking.subtotal != null ? Number(booking.subtotal) : (Number(booking.pricePerDay) || 0) * days;
+    const subtotalPaise = Math.round(baseRupees * 100);
+    const feePaise = booking.commissionPaise > 0
+        ? booking.commissionPaise
+        : Math.round((booking.platformFee != null ? Number(booking.platformFee) : baseRupees * 0.02) * 100);
+    const rentalPaise = booking.rentalPaise > 0 ? booking.rentalPaise : subtotalPaise + feePaise;
+    const depositPaise = booking.depositPaise > 0
+        ? booking.depositPaise
+        : Math.round((Number(booking.securityDeposit) || 0) * 100);
+    return { rentalPaise, feePaise, depositPaise };
+}
+
+function bookingCosts(booking, amounts = {}) {
     const cancelled = ['Cancelled', 'Expired', 'Rejected'].includes(booking.status);
-    const paymentExpected = booking.paidAt || booking.razorpayPaymentId || booking.paymentStatus === 'PAID'
+    const paymentExpected = Boolean(
+        booking.paidAt || booking.razorpayPaymentId || booking.paymentStatus === 'PAID'
         || ['HELD', 'SETTLED'].includes(booking.fundsState)
         || ['Active', 'Returned', 'Disputed', 'Overdue', 'Completed'].includes(booking.status)
-        || Object.keys(amounts).length > 0;
+        || Object.keys(amounts).length > 0
+    );
 
-    // Older payments can lack a wallet history. A quote alone cannot establish what was paid.
-    const missingRental = paymentExpected && amounts.RENTAL_HOLD == null;
-    const missingDeposit = paymentExpected && amounts.DEPOSIT_HOLD == null
-        && (booking.depositPaise > 0 || booking.securityDeposit > 0 || amounts.DEPOSIT_RELEASE > 0 || amounts.DEPOSIT_DEDUCTION > 0);
-    const rental = missingRental ? null : amounts.RENTAL_HOLD || 0;
-    const deposit = missingDeposit ? null : amounts.DEPOSIT_HOLD || 0;
+    const fallback = fallbackBookingAmounts(booking);
+    const hasLedgerRental = amounts.RENTAL_HOLD != null;
+    const hasLedgerDeposit = amounts.DEPOSIT_HOLD != null;
+    const hasAnyLedger = Object.keys(amounts).length > 0;
+
+    // Use exact wallet ledger amounts when present; fall back to snapshotted booking financials for legacy records.
+    const rental = hasLedgerRental ? amounts.RENTAL_HOLD : (paymentExpected ? fallback.rentalPaise : 0);
+    const deposit = hasLedgerDeposit ? amounts.DEPOSIT_HOLD : (paymentExpected ? fallback.depositPaise : 0);
     const paid = rental == null || deposit == null ? null : rental + deposit;
-    const fee = rental == null ? null : Math.min(booking.commissionPaise || 0, rental);
+    const fee = rental == null ? null : Math.min(fallback.feePaise || 0, rental);
+
     const rentalRefund = amounts.RENTAL_RELEASE || 0;
-    const depositRefund = amounts.DEPOSIT_RELEASE || 0;
-    const deducted = amounts.DEPOSIT_DEDUCTION || 0;
-    const settled = amounts.RENTAL_SETTLE || 0;
+    let depositRefund = amounts.DEPOSIT_RELEASE || 0;
+    let deducted = amounts.DEPOSIT_DEDUCTION || 0;
+    let settled = amounts.RENTAL_SETTLE || 0;
+
+    if (!hasAnyLedger && paymentExpected && booking.status === 'Completed' && booking.fundsState === 'SETTLED') {
+        deducted = Math.min(deposit, booking.damagePaise || 0);
+        depositRefund = Math.max(0, deposit - deducted);
+        settled = rental;
+    }
+
     let finalCost = null;
     let state = 'Awaiting payment';
     if (paid == null) {
@@ -748,6 +981,7 @@ function bookingCosts(booking, amounts) {
         depositReturnedPaise: depositRefund, depositDeductedPaise: deducted, finalCostPaise: finalCost, state
     };
 }
+exports._bookingCosts = bookingCosts;
 
 async function addBookingCosts(bookings) {
     const byBooking = new Map();
@@ -935,6 +1169,21 @@ exports.requestExtension = async (req, res) => {
         const result = await Booking.updateOne({ ...filter, endDate: booking.endDate,
             'extensions.status': { $nin: ['Requested', 'Approved'] } }, { $push: { extensions: extension } });
         if (!result.modifiedCount) return extensionError(res, 409, 'An extension is already open or the rental has changed.');
+        try {
+            const { item, renterName } = await bookingNotifInfo(booking);
+            await createNotification({
+                userId: booking.lender,
+                type: 'extension_requested',
+                title: 'Extension requested',
+                text: `${renterName} requested a ${extraDays}-day extension for ${item}.`,
+                link: '/booking-history',
+                booking: booking._id,
+                listing: booking.listing,
+                dedupeKey: `ext:${booking._id}:${extension._id}:Requested`,
+            });
+        } catch (notifErr) {
+            console.error('[Notifications] requestExtension notify error:', notifErr);
+        }
         return res.status(201).json({ success: true, data: extension });
     } catch {
         return extensionError(res, 500, 'Could not request the extension.');
@@ -960,6 +1209,25 @@ exports.reviewExtension = async (req, res) => {
             extensions: { $elemMatch: { _id: ext._id, status: ext.status } }
         }, { $set: { 'extensions.$.status': status } });
         if (!updated.modifiedCount) return extensionError(res, 409, 'The request has changed.');
+        if (status === 'Approved' || status === 'Declined') {
+            try {
+                const { item, lenderName } = await bookingNotifInfo(booking);
+                await createNotification({
+                    userId: booking.renter,
+                    type: status === 'Approved' ? 'extension_approved' : 'extension_declined',
+                    title: status === 'Approved' ? 'Extension approved' : 'Extension declined',
+                    text: status === 'Approved'
+                        ? `${lenderName} approved your extension request for ${item}.`
+                        : `${lenderName} declined your extension request for ${item}.`,
+                    link: '/booking-history',
+                    booking: booking._id,
+                    listing: booking.listing,
+                    dedupeKey: `ext:${booking._id}:${ext._id}:${status}`,
+                });
+            } catch (notifErr) {
+                console.error('[Notifications] reviewExtension notify error:', notifErr);
+            }
+        }
         return res.json({ success: true, data: { ...ext.toObject(), status } });
     } catch {
         return extensionError(res, 500, 'Could not review the extension.');
@@ -1203,6 +1471,22 @@ exports.cancelBooking = async (req, res) => {
 
         // TODO: Stage 6 - Wallet ledger integration (Refund RENTAL_RELEASE + DEPOSIT_RELEASE to tenant wallet if fundsState === 'HELD')
 
+        try {
+            const { item, renterName } = await bookingNotifInfo(updated);
+            await createNotification({
+                userId: updated.lender,
+                type: 'booking_cancelled',
+                title: 'Booking cancelled',
+                text: `${renterName} cancelled their booking for ${item}.`,
+                link: '/booking-history',
+                booking: updated._id,
+                listing: updated.listing,
+                dedupeKey: `cancelled:${updated._id}`,
+            });
+        } catch (notifErr) {
+            console.error('[Notifications] cancelBooking notify error:', notifErr);
+        }
+
         return res.status(200).json({
             success: true,
             message: 'Booking cancelled successfully',
@@ -1314,6 +1598,39 @@ exports.approveBooking = async (req, res) => {
                 { new: true }
             );
             // (Stage 6: if rejected and fundsState === 'HELD', release held funds)
+            if (rejected) {
+                try {
+                    const { item } = await bookingNotifInfo(rejected);
+                    await createNotification({
+                        userId: rejected.renter,
+                        type: 'booking_rejected',
+                        title: 'Booking rejected',
+                        text: `Your request for ${item} was rejected because those dates were taken by another booking.`,
+                        link: '/booking-history',
+                        booking: rejected._id,
+                        listing: rejected.listing,
+                        dedupeKey: `rejected:${rejected._id}`,
+                    });
+                } catch (notifErr) {
+                    console.error('[Notifications] auto-reject notify error:', notifErr);
+                }
+            }
+        }
+
+        try {
+            const { item, lenderName } = await bookingNotifInfo(updated);
+            await createNotification({
+                userId: updated.renter,
+                type: 'booking_approved',
+                title: 'Booking approved',
+                text: `${lenderName} approved your request for ${item}. Pay before ${formatHumanDateTime(updated.paymentDueAt)} to confirm.`,
+                link: '/booking-history',
+                booking: updated._id,
+                listing: updated.listing,
+                dedupeKey: `approved:${updated._id}`,
+            });
+        } catch (notifErr) {
+            console.error('[Notifications] approveBooking notify error:', notifErr);
         }
 
         return res.status(200).json({
@@ -1322,6 +1639,7 @@ exports.approveBooking = async (req, res) => {
             data: updated
         });
     } catch (err) {
+        console.error('[Booking] approveBooking error:', err);
         return res.status(500).json({ success: false, message: 'Internal server error' });
     }
 };
@@ -1356,12 +1674,29 @@ exports.rejectBooking = async (req, res) => {
 
         // TODO: Stage 6 - Wallet ledger integration (Refund RENTAL_RELEASE + DEPOSIT_RELEASE if fundsState === 'HELD')
 
+        try {
+            const { item, lenderName } = await bookingNotifInfo(updated);
+            await createNotification({
+                userId: updated.renter,
+                type: 'booking_rejected',
+                title: 'Booking rejected',
+                text: `${lenderName} rejected your booking request for ${item}.`,
+                link: '/booking-history',
+                booking: updated._id,
+                listing: updated.listing,
+                dedupeKey: `rejected:${updated._id}`,
+            });
+        } catch (notifErr) {
+            console.error('[Notifications] rejectBooking notify error:', notifErr);
+        }
+
         return res.status(200).json({
             success: true,
             message: 'Booking rejected successfully',
             data: updated
         });
     } catch (err) {
+        console.error('[Booking] rejectBooking error:', err);
         return res.status(500).json({ success: false, message: 'Internal server error' });
     }
 };
@@ -1521,6 +1856,22 @@ exports.returnBooking = async (req, res) => {
             return res.status(409).json({ success: false, message: 'Only Active or Overdue bookings can be marked as returned.' });
         }
 
+        try {
+            const { item, renterName } = await bookingNotifInfo(updated);
+            await createNotification({
+                userId: updated.lender,
+                type: 'return_marked',
+                title: 'Item marked returned',
+                text: `${renterName} marked ${item} as returned.`,
+                link: '/booking-history',
+                booking: updated._id,
+                listing: updated.listing,
+                dedupeKey: `returned:${updated._id}`,
+            });
+        } catch (notifErr) {
+            console.error('[Notifications] returnBooking notify error:', notifErr);
+        }
+
         return res.status(200).json({
             success: true,
             message: 'Booking marked as returned successfully. Pending inspection.',
@@ -1556,6 +1907,22 @@ exports.confirmReturn = async (req, res) => {
                 return res.status(403).json({ success: false, message: 'Only the listing owner can confirm return.' });
             }
             return res.status(409).json({ success: false, message: 'Only Active or Returned bookings can be confirmed.' });
+        }
+
+        try {
+            const { item, lenderName } = await bookingNotifInfo(updated);
+            await createNotification({
+                userId: updated.renter,
+                type: 'return_confirmed',
+                title: 'Return confirmed',
+                text: `${lenderName} confirmed the return of ${item}.`,
+                link: '/booking-history',
+                booking: updated._id,
+                listing: updated.listing,
+                dedupeKey: `return_confirmed:${updated._id}`,
+            });
+        } catch (notifErr) {
+            console.error('[Notifications] confirmReturn notify error:', notifErr);
         }
 
         return res.status(200).json({
@@ -1608,6 +1975,22 @@ exports.disputeBooking = async (req, res) => {
         }
 
         // Escrow funds stay frozen pending admin resolution.
+
+        try {
+            const { item, lenderName } = await bookingNotifInfo(updated);
+            await createNotification({
+                userId: updated.renter,
+                type: 'dispute',
+                title: 'Dispute raised',
+                text: `${lenderName} raised a dispute for ${item}.`,
+                link: '/booking-history',
+                booking: updated._id,
+                listing: updated.listing,
+                dedupeKey: `dispute:${updated._id}`,
+            });
+        } catch (notifErr) {
+            console.error('[Notifications] disputeBooking notify error:', notifErr);
+        }
 
         return res.status(200).json({
             success: true,
@@ -1760,6 +2143,24 @@ async function fundBooking(bookingId, renterId, payment) {
             await deliverReceiptEmail(bookingId, 'payment');
         } catch (err) {
             console.warn('[Mail] Payment receipt remains pending:', err.message);
+        }
+    }
+    if (outcome.status === 200 && outcome.body.data && outcome.body.data.paymentStatus === 'PAID') {
+        try {
+            const paidBooking = outcome.body.data;
+            const { item, renterName } = await bookingNotifInfo(paidBooking);
+            await createNotification({
+                userId: paidBooking.lender,
+                type: 'payment_received',
+                title: 'Payment received',
+                text: `${renterName} paid for ${item}. The booking is confirmed.`,
+                link: '/booking-history',
+                booking: paidBooking._id,
+                listing: paidBooking.listing,
+                dedupeKey: `paid:${paidBooking._id}`,
+            });
+        } catch (notifErr) {
+            console.error('[Notifications] fundBooking notify error:', notifErr);
         }
     }
     return outcome;

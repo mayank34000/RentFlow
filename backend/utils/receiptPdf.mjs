@@ -1,5 +1,7 @@
 export function formatCost(paise) {
-    return paise == null ? 'Unavailable' : '₹' + (paise / 100).toLocaleString('en-IN');
+    return paise == null
+        ? 'Unavailable'
+        : '₹' + (paise / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 export function costRows(costs) {

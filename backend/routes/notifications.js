@@ -17,9 +17,19 @@ router.use(authenticateToken);
 router.get('/', notificationController.getMyNotifications);
 
 /*
+ * Get unread notification count
+ */
+router.get('/unread-count', notificationController.getUnreadCount);
+
+/*
  * Mark all notifications as read
  */
 router.put('/read-all', notificationController.markAllRead);
+
+/*
+ * Mark conversation notifications as read
+ */
+router.put('/read-conversation/:conversationId', notificationController.markConversationRead);
 
 /*
  * Mark one notification as read

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
 import { isLoggedIn, getAuthUser, clearAuthSession } from '../services/api';
+import { NotificationBell } from '../Notifications';
 
 // Custom hook for scroll direction to hide/show navbar
 export function useScrollDirection() {
@@ -137,6 +138,10 @@ function MobileMenu({ open, loggedIn, isPremium, logout, onClose }) {
           </>
         ) : (
           <>
+            <div className="home-mobile-notif-row">
+              <NotificationBell onNavigate={onClose} />
+              <span>Notifications</span>
+            </div>
             <Link to="/profile" onClick={onClose}>My Profile</Link>
             <Link to="/wallet" onClick={onClose}>My Wallet</Link>
             <Link to="/booking-history" onClick={onClose}>My Rentals</Link>
@@ -193,12 +198,15 @@ export default function Navbar() {
               <Link to="/signup" className="btn-nav-primary">Get Started</Link>
             </>
           ) : (
-            <ProfileDropdown
-              user={user}
-              profileImage={profileImage}
-              isPremium={isPremium}
-              logout={logout}
-            />
+            <div className="home-nav-user-actions">
+              <NotificationBell />
+              <ProfileDropdown
+                user={user}
+                profileImage={profileImage}
+                isPremium={isPremium}
+                logout={logout}
+              />
+            </div>
           )}
         </div>
 

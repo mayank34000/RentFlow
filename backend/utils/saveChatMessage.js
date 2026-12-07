@@ -2,6 +2,8 @@
 
 const Conversation = require('../models/Conversation');
 const Message = require('../models/Message');
+const Notification = require('../models/Notification');
+const User = require('../models/User');
 
 // Both transports call this after checking that the sender is a participant.
 module.exports = async function saveChatMessage(io, participants, conversationId, sender, text, messageId) {
@@ -36,5 +38,49 @@ module.exports = async function saveChatMessage(io, participants, conversationId
 
     const inboxes = participants.map(id => `user:${id}`);
     io?.to(inboxes).emit('message', message);
+
+    try {
+        const [conv, senderDoc] = await Promise.all([
+            Conversation.findById(conversationId).populate('booking', 'renter lender').lean(),
+            User.findById(sender).select('name username').lean()
+        ]);
+        const list = (participants && participants.length ? participants : conv?.participants) || [];
+        const recipient = list.find(id => String(id) !== String(sender));
+        if (recipient) {
+            const senderName = senderDoc?.name || senderDoc?.username || 'Someone';
+            const isLender = Boolean(conv?.booking && String(conv.booking.lender) === String(sender));
+            const type = isLender ? 'message_reply' : 'message_received';
+            const title = isLender ? 'Reply received' : 'New message';
+            const notifText = isLender
+                ? `${senderName} has answered your query.`
+                : `You have received a new message from ${senderName}.`;
+            const now = new Date();
+            const doc = await Notification.findOneAndUpdate(
+                { user: recipient, type, conversation: conversationId, read: false },
+                {
+                    $set: {
+                        title,
+                        text: notifText,
+                        link: `/chat?conversation=${conversationId}`,
+                        createdAt: now
+                    },
+                    $inc: { count: 1 },
+                    $setOnInsert: {
+                        user: recipient,
+                        type,
+                        conversation: conversationId,
+                        read: false
+                    }
+                },
+                { upsert: true, new: true }
+            ).lean();
+            if (doc) {
+                io?.to(`user:${String(recipient)}`).emit('notification', doc);
+            }
+        }
+    } catch (notifErr) {
+        console.error('[Notifications] saveChatMessage notify error:', notifErr);
+    }
+
     return message;
 };
