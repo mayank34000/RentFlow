@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { GoogleLogin } from '@react-oauth/google';
 import { apiRequest } from './services/api';
 import "./styles/auth.css";
@@ -338,9 +338,9 @@ const Signup = () => {
                                             Terms of Service
                                         </button>{' '}
                                         and{' '}
-                                        <button type="button" className="terms-link">
+                                        <Link to="/policy" className="terms-link" onClick={(e) => e.stopPropagation()}>
                                             Privacy Policy
-                                        </button>
+                                        </Link>
                                     </span>
                                 </label>
 

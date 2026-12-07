@@ -264,7 +264,9 @@ test('sendRentalReminders creates one ending reminder per day bucket and one end
                     return [{ _id: endingId, renter: renterId, lender: lenderId, listing: listingId, endDate: new Date(now.getTime() + 2 * 86400000) }];
                 }
                 if (call === 2) {
-                    return [{ _id: endedId, renter: renterId, lender: lenderId, listing: listingId, endDate: new Date(now.getTime() - 3600000) }];
+                    return [
+                        { _id: endedId, renter: renterId, lender: lenderId, listing: listingId, status: 'Active', endDate: new Date(now.getTime() - 3600000) }
+                    ];
                 }
                 return [];
             }
@@ -279,6 +281,58 @@ test('sendRentalReminders creates one ending reminder per day bucket and one end
     assert.ok(keys.includes(`${renterId}:ending:${endingId}:2`));
     assert.ok(keys.includes(`${renterId}:ended:${endedId}:renter`));
     assert.ok(keys.includes(`${lenderId}:ended:${endedId}:lender`));
+});
+
+test('sendRentalReminders skips renter return reminder for Returned and Completed rentals, keeps it for Active/Overdue', async t => {
+    const now = new Date('2026-12-10T12:00:00Z');
+    const renterId = oid();
+    const lenderId = oid();
+    const listingId = oid();
+    const activeId = oid();
+    const overdueId = oid();
+    const returnedId = oid();
+    const completedId = oid();
+    const store = new Map();
+
+    t.mock.method(Notification, 'updateOne', async (filter, update) => {
+        const key = `${filter.user}:${filter.dedupeKey}`;
+        if (store.has(key)) return { upsertedCount: 0 };
+        store.set(key, update.$setOnInsert);
+        return { upsertedCount: 1, upsertedId: oid() };
+    });
+    t.mock.method(Notification, 'findById', () => ({ lean: async () => ({ _id: oid() }) }));
+    t.mock.method(User, 'findById', id => ({ select: () => ({ lean: async () => ({ _id: id, name: 'User' }) }) }));
+
+    let call = 0;
+    t.mock.method(Booking, 'find', () => ({
+        select: () => ({
+            lean: async () => {
+                call = (call % 3) + 1;
+                if (call === 2) {
+                    const past = new Date(now.getTime() - 3600000);
+                    return [
+                        { _id: activeId, renter: renterId, lender: lenderId, listing: listingId, status: 'Active', endDate: past },
+                        { _id: overdueId, renter: renterId, lender: lenderId, listing: listingId, status: 'Overdue', endDate: past },
+                        { _id: returnedId, renter: renterId, lender: lenderId, listing: listingId, status: 'Returned', endDate: past },
+                        { _id: completedId, renter: renterId, lender: lenderId, listing: listingId, status: 'Completed', endDate: past },
+                    ];
+                }
+                return [];
+            }
+        })
+    }));
+
+    await bookingController._sendRentalReminders(now);
+
+    const keys = [...store.keys()];
+    assert.ok(keys.includes(`${renterId}:ended:${activeId}:renter`));
+    assert.ok(keys.includes(`${renterId}:ended:${overdueId}:renter`));
+    assert.equal(keys.includes(`${renterId}:ended:${returnedId}:renter`), false);
+    assert.equal(keys.includes(`${renterId}:ended:${completedId}:renter`), false);
+    assert.ok(keys.includes(`${lenderId}:ended:${activeId}:lender`));
+    assert.ok(keys.includes(`${lenderId}:ended:${overdueId}:lender`));
+    assert.ok(keys.includes(`${lenderId}:ended:${returnedId}:lender`));
+    assert.ok(keys.includes(`${lenderId}:ended:${completedId}:lender`));
 });
 
 test('sendPremiumReminders notifies at 7, 3, 1 days only, expired once, and renewed user gets no stale expired notice', async t => {

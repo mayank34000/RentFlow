@@ -401,20 +401,22 @@ async function sendRentalReminders(now = new Date()) {
         const ended = await Booking.find({
             status: { $in: ['Active', 'Completed', 'Returned', 'Overdue'] },
             endDate: { $gt: sevenDaysAgo, $lte: now },
-        }).select('_id renter lender listing endDate').lean();
+        }).select('_id renter lender listing endDate status').lean();
 
         for (const b of ended) {
             const { item } = await bookingNotifInfo(b);
-            await createNotification({
-                userId: b.renter,
-                type: 'rental_ended',
-                title: 'Rental ended',
-                text: `Rental ended, please return ${item}`,
-                link: '/booking-history',
-                booking: b._id,
-                listing: b.listing,
-                dedupeKey: `ended:${b._id}:renter`,
-            });
+            if (['Active', 'Overdue'].includes(b.status)) {
+                await createNotification({
+                    userId: b.renter,
+                    type: 'rental_ended',
+                    title: 'Rental ended',
+                    text: `Rental ended, please return ${item}`,
+                    link: '/booking-history',
+                    booking: b._id,
+                    listing: b.listing,
+                    dedupeKey: `ended:${b._id}:renter`,
+                });
+            }
             await createNotification({
                 userId: b.lender,
                 type: 'rental_ended',
