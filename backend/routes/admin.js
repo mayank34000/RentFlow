@@ -133,6 +133,9 @@ router.patch('/users/:id', auth, admin, async (req, res, next) => {
       });
     }
 
+    const previousUser = updates.role === 'user'
+      ? await User.findById(req.params.id).select('role').lean()
+      : null;
     const user = await User.findByIdAndUpdate(
       req.params.id,
       { $set: updates },
@@ -141,6 +144,14 @@ router.patch('/users/:id', auth, admin, async (req, res, next) => {
 
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    if (previousUser?.role === 'admin' && user.role === 'user') {
+      try {
+        req.app.get('io')?.in(`user:${user._id}`).disconnectSockets(true);
+      } catch (_) {
+        // Do not change the successful REST update if socket revocation is unavailable.
+      }
     }
 
     res.json({ success: true, message: 'User updated successfully.', user });
@@ -172,6 +183,12 @@ router.delete('/users/:id', auth, admin, async (req, res, next) => {
     const user = await User.findByIdAndDelete(req.params.id).select('-passwordHash');
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    try {
+      req.app.get('io')?.in(`user:${user._id}`).disconnectSockets(true);
+    } catch (_) {
+      // Do not change the successful REST deletion if socket revocation is unavailable.
     }
 
     res.json({

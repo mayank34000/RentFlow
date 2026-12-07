@@ -574,6 +574,19 @@ exports.reportConversation = async (req, res) => {
             status: 'open'
         });
 
+        const io = req.app.get('io');
+        if (io && typeof io.to === 'function') {
+            try {
+                io.to('admin:reports').emit('chat_report_created', {
+                    reportId: String(report._id),
+                    status: report.status,
+                    createdAt: report.createdAt.toISOString()
+                });
+            } catch (_) {
+                // Report persistence must succeed even if socket delivery is unavailable.
+            }
+        }
+
         return res.status(201).json({
             success: true,
             message: 'Report submitted successfully.',
