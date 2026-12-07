@@ -3,12 +3,46 @@ const mongoose = require('mongoose');
 const auth = require('../middleware/auth');
 const admin = require('../middleware/admin');
 const Feedback = require('../models/Feedback');
+const User = require('../models/User');
 
 const router = express.Router();
 
 // Helper: returns true when the given string is not a valid MongoDB ObjectId.
 function isInvalidId(id) {
   return !mongoose.Types.ObjectId.isValid(id);
+}
+
+// Load the feedback once, allow an existing owner, and require the shared
+// current-role admin middleware for every cross-user mutation.
+async function authorizeFeedbackMutation(req, res, next) {
+  try {
+    if (isInvalidId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid feedback ID format.' });
+    }
+
+    const feedback = await Feedback.findById(req.params.id);
+    if (!feedback) {
+      return res.status(404).json({ success: false, message: 'Feedback not found.' });
+    }
+
+    req.feedback = feedback;
+    const userId = req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'Authentication required.' });
+    }
+
+    if (String(feedback.user) === String(userId)) {
+      const currentUser = await User.exists({ _id: userId });
+      if (!currentUser) {
+        return res.status(401).json({ success: false, message: 'Authentication required.' });
+      }
+      return next();
+    }
+
+    return admin(req, res, next);
+  } catch (err) {
+    return next(err);
+  }
 }
 
 // ─── POST /api/feedback ───────────────────────────────────────
@@ -84,21 +118,9 @@ router.get('/:id', auth, async (req, res, next) => {
 // ─── PATCH /api/feedback/:id ──────────────────────────────────
 // Users can update their own feedback. Admins can update any feedback.
 // Does NOT allow changing the feedback owner.
-router.patch('/:id', auth, async (req, res, next) => {
+router.patch('/:id', auth, authorizeFeedbackMutation, async (req, res, next) => {
   try {
-    if (isInvalidId(req.params.id)) {
-      return res.status(400).json({ success: false, message: 'Invalid feedback ID format.' });
-    }
-
-    const feedback = await Feedback.findById(req.params.id);
-    if (!feedback) {
-      return res.status(404).json({ success: false, message: 'Feedback not found.' });
-    }
-
-    // Authorization check: Must be owner or an admin
-    if (feedback.user.toString() !== req.user.id && req.user.role !== 'admin') {
-      return res.status(403).json({ success: false, message: 'You are not authorized to update this feedback.' });
-    }
+    const feedback = req.feedback;
 
     const { rating, comment } = req.body;
 
@@ -129,21 +151,9 @@ router.patch('/:id', auth, async (req, res, next) => {
 
 // ─── DELETE /api/feedback/:id ─────────────────────────────────
 // Users can delete their own feedback. Admins can delete any feedback.
-router.delete('/:id', auth, async (req, res, next) => {
+router.delete('/:id', auth, authorizeFeedbackMutation, async (req, res, next) => {
   try {
-    if (isInvalidId(req.params.id)) {
-      return res.status(400).json({ success: false, message: 'Invalid feedback ID format.' });
-    }
-
-    const feedback = await Feedback.findById(req.params.id);
-    if (!feedback) {
-      return res.status(404).json({ success: false, message: 'Feedback not found.' });
-    }
-
-    // Authorization check: Must be owner or an admin
-    if (feedback.user.toString() !== req.user.id && req.user.role !== 'admin') {
-      return res.status(403).json({ success: false, message: 'You are not authorized to delete this feedback.' });
-    }
+    const feedback = req.feedback;
 
     await Feedback.deleteOne({ _id: feedback._id });
 

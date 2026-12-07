@@ -73,16 +73,20 @@ test('admin chat reports APIs enforce access, return safe report context, and re
     const origin = 'http://127.0.0.1:' + server.address().port;
 
     const secretMarker = randomUUID();
-    const [adminUser, userOne, userTwo, outsider] = await User.create([
+    const [adminUser, userOne, userTwo, outsider, demotedAdmin, deletedAdmin] = await User.create([
         { name: 'Reports Admin', email: `admin-${randomUUID()}@example.test`, passwordHash: `hash-${secretMarker}`, role: 'admin', phone: `phone-${secretMarker}`, address: `address-${secretMarker}`, razorpayPaymentId: `payment-${secretMarker}` },
         { name: 'Report User One', email: `user-one-${randomUUID()}@example.test`, passwordHash: `hash-${secretMarker}`, phone: `phone-${secretMarker}`, address: `address-${secretMarker}`, razorpayPaymentId: `payment-${secretMarker}` },
         { name: 'Report User Two', email: `user-two-${randomUUID()}@example.test`, passwordHash: `hash-${secretMarker}`, phone: `phone-${secretMarker}`, address: `address-${secretMarker}`, razorpayPaymentId: `payment-${secretMarker}` },
         { name: 'Report Outsider', email: `outsider-${randomUUID()}@example.test`, passwordHash: `hash-${secretMarker}` },
+        { name: 'Admin To Demote', email: `demoted-${randomUUID()}@example.test`, passwordHash: `hash-${secretMarker}`, role: 'admin' },
+        { name: 'Admin To Delete', email: `deleted-admin-${randomUUID()}@example.test`, passwordHash: `hash-${secretMarker}`, role: 'admin' },
     ]);
 
     const tokenFor = user => jwt.sign({ userId: user.id, role: user.role }, jwtSecret);
     const adminToken = tokenFor(adminUser);
     const userToken = tokenFor(userOne);
+    const demotedAdminToken = tokenFor(demotedAdmin);
+    const deletedAdminToken = tokenFor(deletedAdmin);
 
     async function request(path, { token = adminToken, method = 'GET', body } = {}) {
         const headers = {};
@@ -375,4 +379,30 @@ test('admin chat reports APIs enforce access, return safe report context, and re
         { disputeReason: bookingAfter.disputeReason, disputedAt: bookingAfter.disputedAt, status: bookingAfter.status },
         disputeFieldsBefore
     );
+
+    // Old admin tokens must stop working immediately after the account loses
+    // admin access or is deleted. Check every report endpoint for both cases.
+    const demotion = await request('/api/admin/users/' + demotedAdmin.id, {
+        method: 'PATCH',
+        body: { role: 'user' },
+    });
+    assert.equal(demotion.status, 200, JSON.stringify(demotion.body));
+    assert.equal(demotion.body.user.role, 'user');
+
+    for (const [path, method] of protectedCalls) {
+        const denied = await request(path, { token: demotedAdminToken, method });
+        assert.equal(denied.status, 403, `demoted admin: ${method} ${path}`);
+        assert.equal(denied.body.message, 'Access denied. Admins only.');
+    }
+    assert.equal((await Report.findById(reports.openNew.id)).status, 'open');
+
+    const deletion = await request('/api/admin/users/' + deletedAdmin.id, { method: 'DELETE' });
+    assert.equal(deletion.status, 200, JSON.stringify(deletion.body));
+
+    for (const [path, method] of protectedCalls) {
+        const denied = await request(path, { token: deletedAdminToken, method });
+        assert.equal(denied.status, 401, `deleted admin: ${method} ${path}`);
+        assert.equal(denied.body.message, 'Authentication required.');
+    }
+    assert.equal((await Report.findById(reports.openNew.id)).status, 'open');
 });
