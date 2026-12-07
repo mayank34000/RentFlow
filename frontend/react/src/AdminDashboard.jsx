@@ -37,6 +37,7 @@ const FILTERS = ['all', ...KYC_STATES];
 const NAV_LINKS = [
   { label: 'Dashboard', path: '/admin-dashboard', page: 'dashboard' },
   { label: 'Analytics', path: '/analytics', page: 'analytics' },
+  { label: 'Reports', path: '/reports', page: 'reports' },
   { label: 'Feedback', path: '/feedback', page: 'feedback' }
 ];
 
@@ -163,7 +164,10 @@ export function AdminNavbar({ pendingCount = 0, onBellClick = () => {}, activePa
         </button>
 
         <nav className="ad-nav-links" aria-label="Admin">
-          {NAV_LINKS.filter((link) => link.page !== 'analytics' || me?.role === 'admin').map((link) => (
+          {NAV_LINKS.filter((link) =>
+            (link.page !== 'analytics' || me?.role === 'admin') &&
+            (link.page !== 'reports' || me?.role === 'admin')
+          ).map((link) => (
             <button
               key={link.label}
               type="button"

@@ -5,6 +5,7 @@ const Conversation = require('../models/Conversation');
 const Message = require('../models/Message');
 const Booking = require('../models/Booking');
 const Listing = require('../models/Listing');
+const Report = require('../models/Report');
 const saveChatMessage = require('../utils/saveChatMessage');
 
 exports.getOrCreateConversation = async (req, res) => {
@@ -133,31 +134,42 @@ exports.markConversationRead = async (req, res) => {
     }
 };
 
+
 exports.getMyConversations = async (req, res) => {
     try {
         const userId = req.user._id;
 
-        const conversations = await Conversation.find({ participants: userId })
+        const conversations = await Conversation.find({
+            participants: userId
+        })
             .sort({ lastMessageAt: -1 })
             .populate('booking')
-            .populate('participants', 'username name avatar')
+            .populate(
+                'participants',
+                'name username avatar profileImage createdAt'
+            )
             .populate('lastMessage');
 
         const conversationIds = conversations.map(c => c._id);
 
-        let unreadCountsMap = {};
+        const unreadCountsMap = {};
+
         if (conversationIds.length > 0) {
             const counts = await Message.aggregate([
                 {
                     $match: {
-                        conversation: { $in: conversationIds },
-                        sender: { $ne: new mongoose.Types.ObjectId(userId) },
+                        conversation: {
+                            $in: conversationIds
+                        },
+                        sender: {
+                            $ne: new mongoose.Types.ObjectId(userId)
+                        },
                         readAt: null
                     }
                 },
                 {
                     $group: {
-                        _id: "$conversation",
+                        _id: '$conversation',
                         count: { $sum: 1 }
                     }
                 }
@@ -168,31 +180,123 @@ exports.getMyConversations = async (req, res) => {
             });
         }
 
-        const listingIds = conversations.map(conv => conv.booking?.listing).filter(Boolean);
+        // Fetch rental items from the existing Listing collection
+        const listingIds = conversations
+            .map(conv => conv.booking?.listing)
+            .filter(Boolean);
+
         const listings = listingIds.length
-            ? await Listing.find({ _id: { $in: listingIds } }).select('title').lean()
+            ? await Listing.find({
+                _id: { $in: listingIds }
+            })
+                .select(
+                    'title image price period category condition conditionLabel description city'
+                )
+                .lean()
             : [];
-        const titles = new Map(listings.map(listing => [String(listing._id), listing.title]));
+
+        const listingsMap = new Map(
+            listings.map(listing => [
+                String(listing._id),
+                listing
+            ])
+        );
 
         const data = conversations.map(doc => {
-            const conv = doc.toObject ? doc.toObject() : doc;
-            if (conv.booking) {
-                conv.rentalSummary = {
-                    itemTitle: conv.booking.itemTitle || titles.get(String(conv.booking.listing)) || null,
-                    startDate: conv.booking.startDate || null,
-                    endDate: conv.booking.endDate || null
+            const conv = doc.toObject
+                ? doc.toObject()
+                : doc;
+
+            // Find the other participant
+            const other = conv.participants?.find(
+                participant =>
+                    participant &&
+                    String(participant._id) !== String(userId)
+            );
+
+            const booking = conv.booking;
+
+            // Determine the other participant's booking role
+            if (other) {
+                let role = 'user';
+
+                if (
+                    booking &&
+                    String(booking.lender) === String(other._id)
+                ) {
+                    role = 'lender';
+                } else if (
+                    booking &&
+                    String(booking.renter) === String(other._id)
+                ) {
+                    role = 'renter';
+                }
+
+                conv.otherUser = {
+                    _id: other._id,
+                    name: other.name || other.username || 'User',
+                    avatar: other.profileImage || other.avatar || '',
+                    createdAt: other.createdAt,
+                    role
                 };
             }
-            conv.unreadCount = unreadCountsMap[String(conv._id)] || 0;
+
+            // Attach existing rental item information
+            const listing = booking
+                ? listingsMap.get(String(booking.listing))
+                : null;
+
+            conv.listing = listing
+                ? {
+                    ...listing,
+                    location: listing.city
+                }
+                : null;
+
+            // Preserve existing dedicated Chat compatibility
+            if (booking) {
+                conv.rentalSummary = {
+                    itemTitle:
+                        booking.itemTitle ||
+                        listing?.title ||
+                        null,
+                    startDate: booking.startDate || null,
+                    endDate: booking.endDate || null
+                };
+            }
+
+            // Preserve per-user archive functionality
+            conv.archived = (conv.archivedBy || []).some(
+                id => String(id) === String(userId)
+            );
+
+            delete conv.archivedBy;
+
+            conv.unreadCount =
+                unreadCountsMap[String(conv._id)] || 0;
+
             return conv;
         });
 
-        return res.status(200).json({ success: true, data });
+        return res.status(200).json({
+            success: true,
+            data
+        });
+
     } catch (err) {
+        console.error('Failed to fetch conversations:', err);
+
         if (err.name === 'MissingSchemaError') {
-            return res.status(503).json({ success: false, message: 'Referenced model not available yet' });
+            return res.status(503).json({
+                success: false,
+                message: 'Referenced model not available yet'
+            });
         }
-        return res.status(500).json({ success: false, message: 'Internal server error' });
+
+        return res.status(500).json({
+            success: false,
+            message: 'Internal server error'
+        });
     }
 };
 
@@ -375,16 +479,33 @@ exports.toggleArchiveConversation = async (req, res) => {
             });
         }
 
-        conversation.archived = archived;
-        await conversation.save();
+        const updatedConversation = await Conversation.findOneAndUpdate({
+            _id: conversationId,
+            participants: req.user._id
+        },
+        archived
+        ? { $addToSet: { archivedBy: req.user._id } }
+        : { $pull: { archivedBy: req.user._id } },
+        { new: true }
+    );
+    if (!updatedConversation) {
+    return res.status(404).json({
+        success: false,
+        message: 'Conversation not found.'
+    });
+}
+const data = updatedConversation.toObject();
 
-        return res.status(200).json({
-            success: true,
-            message: archived
-                ? 'Conversation archived.'
-                : 'Conversation restored.',
-            data: conversation
-        });
+data.archived = archived;
+delete data.archivedBy;
+
+return res.status(200).json({
+    success: true,
+    message: archived
+        ? 'Conversation archived.'
+        : 'Conversation restored.',
+    data
+});
     } catch (err) {
         return res.status(500).json({
             success: false,
@@ -396,7 +517,7 @@ exports.toggleArchiveConversation = async (req, res) => {
 exports.reportConversation = async (req, res) => {
     try {
         const conversationId = req.params.id;
-        const { reason } = req.body;
+        const reason = req.body?.reason;
 
         if (
             typeof conversationId !== 'string' ||
@@ -415,6 +536,14 @@ exports.reportConversation = async (req, res) => {
             });
         }
 
+        const trimmedReason = reason.trim();
+        if (trimmedReason.length > 1000) {
+            return res.status(400).json({
+                success: false,
+                message: 'Report reason cannot exceed 1000 characters.'
+            });
+        }
+
         const conversation = await Conversation.findById(conversationId);
 
         if (!conversation) {
@@ -424,7 +553,7 @@ exports.reportConversation = async (req, res) => {
             });
         }
 
-        const userId = String(req.user._id);
+        const userId = String(req.user._id || req.user.id);
 
         if (
             !conversation.participants.some(
@@ -437,17 +566,50 @@ exports.reportConversation = async (req, res) => {
             });
         }
 
-        console.log('[Chat] User report:', {
-            conversationId,
-            reportedBy: userId,
-            reason: reason.trim()
+        const report = await Report.create({
+            reporter: userId,
+            conversation: conversation._id,
+            booking: conversation.booking || null,
+            reason: trimmedReason,
+            status: 'open'
         });
+
+        const io = req.app.get('io');
+        if (io && typeof io.to === 'function') {
+            try {
+                io.to('admin:reports').emit('chat_report_created', {
+                    reportId: String(report._id),
+                    status: report.status,
+                    createdAt: report.createdAt.toISOString()
+                });
+            } catch (_) {
+                // Report persistence must succeed even if socket delivery is unavailable.
+            }
+        }
 
         return res.status(201).json({
             success: true,
-            message: 'Report submitted successfully.'
+            message: 'Report submitted successfully.',
+            report: {
+                _id: report._id,
+                reporter: report.reporter,
+                conversation: report.conversation,
+                booking: report.booking,
+                reason: report.reason,
+                status: report.status,
+                createdAt: report.createdAt,
+                reviewedBy: report.reviewedBy,
+                resolvedAt: report.resolvedAt
+            }
         });
     } catch (err) {
+        if (err.code === 11000) {
+            return res.status(409).json({
+                success: false,
+                message: 'You have already reported this conversation.'
+            });
+        }
+
         return res.status(500).json({
             success: false,
             message: 'Internal server error'

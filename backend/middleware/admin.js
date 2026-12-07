@@ -7,20 +7,43 @@
 //
 //   router.get('/some-admin-route', auth, admin, handler);
 //
-// The role is read exclusively from the JWT payload (req.user.role).
-// It is NEVER taken from req.body, query params, or request headers.
+// The user ID comes from the verified JWT. The current role and account
+// existence are checked in MongoDB so demoted or deleted admins lose access
+// even when they still hold an unexpired token.
 
-function admin(req, res, next) {
+const mongoose = require('mongoose');
+const User = require('../models/User');
+
+async function admin(req, res, next) {
   // Safety check: if auth middleware didn't run or failed silently, reject here.
   if (!req.user) {
     return res.status(401).json({ success: false, message: 'Authentication required.' });
   }
 
-  if (req.user.role !== 'admin') {
-    return res.status(403).json({ success: false, message: 'Access denied. Admins only.' });
+  const userId = req.user._id || req.user.id;
+  if (typeof userId !== 'string' || !mongoose.Types.ObjectId.isValid(userId)) {
+    return res.status(401).json({ success: false, message: 'Authentication required.' });
   }
 
-  next();
+  try {
+    const currentUser = await User.findById(userId).select('role').lean();
+
+    if (!currentUser) {
+      return res.status(401).json({ success: false, message: 'Authentication required.' });
+    }
+
+    if (currentUser.role !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Access denied. Admins only.' });
+    }
+
+    return next();
+  } catch (err) {
+    console.error('[Admin Middleware] Unable to verify current admin access.', err);
+    return res.status(503).json({
+      success: false,
+      message: 'Unable to verify admin access. Please try again.',
+    });
+  }
 }
 
 module.exports = admin;
