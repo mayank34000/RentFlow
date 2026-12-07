@@ -5,6 +5,9 @@ const admin = require('../middleware/admin');
 const User = require('../models/User');
 const Feedback = require('../models/Feedback');
 const Booking = require('../models/Booking');
+const Report = require('../models/Report');
+const Conversation = require('../models/Conversation');
+const Message = require('../models/Message');
 
 const router = express.Router();
 
@@ -22,13 +25,21 @@ function isInvalidId(id) {
   return !mongoose.Types.ObjectId.isValid(id);
 }
 
+// Forward a generic message so database details are never returned to clients.
+function forwardReportError(err, next, message) {
+  console.error(`[Admin Reports] ${message}`, err);
+  const safeError = new Error(message);
+  safeError.statusCode = 500;
+  next(safeError);
+}
+
 // ─── Lazy Listing model helper ────────────────────────────────
 // The Listing model is owned by Madhav and may not be registered at server
 // startup (e.g. during Phase 2 development). This helper attempts to retrieve
 // the already-registered model from Mongoose's internal registry at the moment
-// a request arrives. If the model is not registered yet, it returns null and
-// the calling route responds with 503. This mirrors the identical pattern used
-// in bookingController.js (getListingModel).
+// a request arrives. If the model is not registered, callers skip population
+// and return the listing reference without populated details. This mirrors the
+// identical pattern used in bookingController.js (getListingModel).
 //
 // IMPORTANT: Do NOT convert this to a top-level require('../models/Listing').
 // That would throw "Cannot find module" at startup if Listing.js does not exist.
@@ -549,6 +560,198 @@ router.patch('/bookings/:id/cancel', auth, admin, async (req, res, next) => {
     });
   } catch (err) {
     next(err);
+  }
+});
+
+// ════════════════════════════════════════════════════════════════
+// ADMIN CHAT REPORT ROUTES
+// Reports are separate from booking disputes and do not update Booking status.
+// ════════════════════════════════════════════════════════════════
+
+// ─── GET /api/admin/reports ───────────────────────────────────
+// Returns a paginated report queue, with collection-wide open/resolved counts.
+router.get('/reports', auth, admin, async (req, res, next) => {
+  try {
+    const status = req.query.status;
+    if (status !== undefined && !['open', 'resolved'].includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid status filter. Must be 'open' or 'resolved'.",
+      });
+    }
+
+    const page = req.query.page === undefined ? 1 : Number(req.query.page);
+    const limit = req.query.limit === undefined ? 20 : Number(req.query.limit);
+    if (!Number.isSafeInteger(page) || page < 1) {
+      return res.status(400).json({ success: false, message: 'page must be a positive integer.' });
+    }
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      return res.status(400).json({ success: false, message: 'limit must be an integer between 1 and 100.' });
+    }
+    const skip = (page - 1) * limit;
+    if (!Number.isSafeInteger(skip)) {
+      return res.status(400).json({ success: false, message: 'Pagination offset is too large.' });
+    }
+
+    const filter = status ? { status } : {};
+    const [reports, total, open, resolved] = await Promise.all([
+      Report.find(filter)
+        .populate({ path: 'reporter', select: 'name email' })
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      Report.countDocuments(filter),
+      Report.countDocuments({ status: 'open' }),
+      Report.countDocuments({ status: 'resolved' }),
+    ]);
+
+    return res.json({
+      success: true,
+      reports,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+      },
+      counts: { open, resolved },
+    });
+  } catch (err) {
+    forwardReportError(err, next, 'Unable to load reports.');
+  }
+});
+
+// ─── GET /api/admin/reports/:id ───────────────────────────────
+// Returns one report with restricted participant, booking, and message context.
+router.get('/reports/:id', auth, admin, async (req, res, next) => {
+  try {
+    if (isInvalidId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid report ID format.' });
+    }
+
+    const report = await Report.findById(req.params.id)
+      .populate({ path: 'reporter', select: 'name email' })
+      .populate({ path: 'reviewedBy', select: 'name email' })
+      .lean();
+    if (!report) {
+      return res.status(404).json({ success: false, message: 'Report not found.' });
+    }
+
+    let conversationContext = null;
+    let conversationBookingId = null;
+    let messages = [];
+    if (report.conversation) {
+      const conversation = await Conversation.findById(report.conversation)
+        .select('participants booking createdAt')
+        .populate({ path: 'participants', select: 'name email' })
+        .lean();
+
+      if (conversation) {
+        conversationBookingId = conversation.booking || null;
+        conversationContext = {
+          _id: conversation._id,
+          participants: (conversation.participants || []).filter(Boolean),
+          createdAt: conversation.createdAt,
+        };
+
+        const recentMessages = await Message.find({ conversation: conversation._id })
+          .select('sender text createdAt')
+          .populate({ path: 'sender', select: 'name email' })
+          .sort({ createdAt: -1 })
+          .limit(50)
+          .lean();
+        messages = recentMessages.reverse();
+      }
+    }
+
+    const bookingId = report.booking || conversationBookingId;
+    let bookingContext = null;
+    if (bookingId) {
+      let bookingQuery = Booking.findById(bookingId)
+        .select('status startDate endDate listing');
+      if (getListingModel()) {
+        bookingQuery = bookingQuery.populate({ path: 'listing', select: 'title category' });
+      }
+
+      const booking = await bookingQuery.lean();
+      if (booking) {
+        let listing = null;
+        if (booking.listing) {
+          if (typeof booking.listing === 'object' && booking.listing._id) {
+            listing = {
+              _id: booking.listing._id,
+              title: booking.listing.title,
+              category: booking.listing.category,
+            };
+          } else {
+            // Keep the reference available if Listing is not registered in this process.
+            listing = { _id: booking.listing };
+          }
+        }
+        bookingContext = {
+          _id: booking._id,
+          status: booking.status,
+          startDate: booking.startDate,
+          endDate: booking.endDate,
+          listing,
+        };
+      }
+    }
+
+    return res.json({
+      success: true,
+      report,
+      conversation: conversationContext ? { ...conversationContext, messages } : null,
+      booking: bookingContext,
+    });
+  } catch (err) {
+    forwardReportError(err, next, 'Unable to load report details.');
+  }
+});
+
+// ─── PATCH /api/admin/reports/:id/resolve ─────────────────────
+// Atomically resolves only open reports and records the authenticated reviewer.
+router.patch('/reports/:id/resolve', auth, admin, async (req, res, next) => {
+  try {
+    if (isInvalidId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid report ID format.' });
+    }
+
+    const reviewerId = req.user._id || req.user.id;
+    if (!reviewerId || isInvalidId(String(reviewerId))) {
+      return res.status(401).json({ success: false, message: 'Authenticated admin ID is invalid.' });
+    }
+
+    const report = await Report.findOneAndUpdate(
+      { _id: req.params.id, status: 'open' },
+      {
+        $set: {
+          status: 'resolved',
+          reviewedBy: reviewerId,
+          resolvedAt: new Date(),
+        },
+      },
+      { new: true, runValidators: true }
+    )
+      .populate({ path: 'reporter', select: 'name email' })
+      .populate({ path: 'reviewedBy', select: 'name email' });
+
+    if (!report) {
+      const exists = await Report.exists({ _id: req.params.id });
+      if (!exists) {
+        return res.status(404).json({ success: false, message: 'Report not found.' });
+      }
+      return res.status(409).json({ success: false, message: 'Report has already been resolved.' });
+    }
+
+    return res.json({
+      success: true,
+      message: 'Report resolved successfully.',
+      report,
+    });
+  } catch (err) {
+    forwardReportError(err, next, 'Unable to resolve report.');
   }
 });
 
