@@ -2,7 +2,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { io } from 'socket.io-client';
-import '../../css/index.css';
+import './styles/index.css';
 import './styles/chat.css';
 import { useTheme, useScrollHide } from './useNavbarBehavior';
 import Navbar from './components/Navbar';
@@ -695,7 +695,7 @@ export default function Chat() {
                 playsInline
             >
                 <source
-                    src="../../assets/video.mp4"
+                    src="/assets/video.mp4"
                     type="video/mp4"
                 />
             </video>

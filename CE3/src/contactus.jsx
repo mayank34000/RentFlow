@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import '../../css/index.css';
+import './styles/index.css';
 import './styles/contactus.css';
 import { useTheme, useScrollHide } from './useNavbarBehavior';
 import Navbar from './components/Navbar';
@@ -127,7 +127,7 @@ export default function ContactUs() {
     return (
         <>
             <video className="bg-video" autoPlay muted loop playsInline>
-                <source src="../../assets/video.mp4" type="video/mp4" />
+                <source src="/assets/video.mp4" type="video/mp4" />
             </video>
             <div className="overlay"></div>
 

@@ -137,18 +137,16 @@ document.addEventListener("DOMContentLoaded", () => {
         submitBtn.textContent = "Sending...";
         submitBtn.disabled = true;
 
-        // Simulate network request using Promises and setTimeout
-        new Promise((resolve, reject) => {
-            setTimeout(() => {
-                // Simulate a successful API call 95% of the time
-                if (Math.random() > 0.05) {
-                    resolve("Message sent successfully");
-                } else {
-                    reject(new Error("Network Error"));
-                }
-            }, 1500); // 1.5 second delay
+        fetch('/api/contact', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, email, subject, message })
         })
-        .then((successMsg) => {
+        .then(async response => {
+            if (!response.ok) {
+                const error = await response.json();
+                throw new Error(error.message);
+            }
             showToast("Your message has been sent. We'll be in touch soon!");
             contactForm.reset();
             contactModal.classList.remove("show");

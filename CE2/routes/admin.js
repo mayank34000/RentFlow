@@ -448,7 +448,7 @@ router.get('/analytics/overview', auth, admin, async (req, res, next) => {
 // lists "admin" as an allowed actor for Pending → Cancelled and
 // Approved → Cancelled transitions.
 //
-// Status enum values are taken verbatim from backend/models/Booking.js:
+// Status enum values are taken verbatim from CE2/models/Booking.js:
 //   'Pending', 'Approved', 'Active', 'Completed', 'Returned',
 //   'Cancelled', 'Rejected'
 // ════════════════════════════════════════════════════════════════

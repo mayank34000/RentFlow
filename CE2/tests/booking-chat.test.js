@@ -11,7 +11,7 @@ const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');
 const { Server } = require('socket.io');
 const clientPath = require.resolve('socket.io-client', {
-    paths: [__dirname, path.resolve(__dirname, '../../frontend/react')]
+    paths: [__dirname, path.resolve(__dirname, '../../CE3')]
 });
 const { io: connect } = require(clientPath);
 const chatRoutes = require('../routes/chat');

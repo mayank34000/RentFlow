@@ -30,7 +30,7 @@ function getCatalogProducts() {
     if (cachedCatalog) return cachedCatalog;
     try {
         const primaryPath = path.resolve(__dirname, '../data/products.json');
-        const fallbackPath = path.resolve(__dirname, '../../frontend/react/public/js/products.json');
+        const fallbackPath = path.resolve(__dirname, '../../CE3/public/js/products.json');
         const targetPath = fs.existsSync(primaryPath) ? primaryPath : (fs.existsSync(fallbackPath) ? fallbackPath : null);
 
         if (targetPath) {
