@@ -288,20 +288,35 @@ function ConditionComparison({ bookingId }) {
     const [open, setOpen] = useState(false);
     const [records, setRecords] = useState(null);
     const [error, setError] = useState('');
+    const [attempt, setAttempt] = useState(0);
     useEffect(() => {
         if (!open) return;
         let selected = true;
         setRecords(null);
         setError('');
         apiRequest(`/api/bookings/${bookingId}/condition`).then(({ data }) => {
-            if (selected) setRecords(data.data);
-        }).catch(err => { if (selected) setError(err.message); });
+            if (selected) setRecords(data.data || { pickup: null, returned: null });
+        }).catch(err => {
+            if (!selected) return;
+            if (err.status === 404) {
+                setRecords({ pickup: null, returned: null });
+            } else {
+                setError(err.message || 'Could not load condition records.');
+            }
+        });
         return () => { selected = false; };
-    }, [open, bookingId]);
+    }, [open, bookingId, attempt]);
     return (
         <details onToggle={e => setOpen(e.currentTarget.open)}>
             <summary>Item condition</summary>
-            {open && (error ? <p role="alert">{error}</p> : !records ? <p>Loading records…</p> : (
+            {open && (error ? (
+                <div role="alert" style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
+                    <span>{error}</span>
+                    <button type="button" className="btn-receipt" onClick={() => setAttempt(a => a + 1)}>Retry</button>
+                </div>
+            ) : !records ? <p>Loading records…</p> : !records.pickup && !records.returned ? (
+                <p>No condition report yet.</p>
+            ) : (
                 <div className="condition-comparison">
                     {[['Pickup', records.pickup], ['Return', records.returned]].map(([title, record]) => (
                         <section key={title}>
@@ -327,6 +342,19 @@ function mapBookingToUI(booking) {
     const listing = booking.listing || {};
     const lender = booking.lender || {};
     const renter = booking.renter || {};
+    // Older bookings may not include the cost breakdown. Keep the page usable
+    // and show those amounts as unavailable instead of crashing during render.
+    const costs = booking.costs || {
+        rentalChargePaise: null,
+        feePaise: null,
+        depositCollectedPaise: null,
+        amountPaidPaise: null,
+        depositReturnedPaise: null,
+        rentalRefundPaise: null,
+        depositDeductedPaise: null,
+        finalCostPaise: null,
+        state: 'Cost details unavailable'
+    };
 
     // Standard image resolution: handles both listing.image and listing.images array
     const rawImage = (Array.isArray(listing.images) && listing.images[0]) || listing.image;
@@ -350,7 +378,7 @@ function mapBookingToUI(booking) {
         startDate: booking.startDate,
         endDate: booking.endDate,
         duration: booking.totalDays,
-        costs: booking.costs,
+        costs,
         quotePaise: booking.status === 'Pending' ? Math.round(booking.total * 100)
             : (booking.rentalPaise || Math.round((booking.subtotal || 0) * 100))
             + (booking.depositPaise || Math.round((booking.securityDeposit || 0) * 100)),
@@ -433,7 +461,7 @@ export default function BookingHistory() {
         active: bookings.filter(b => b.status === 'Active').length,
         returned: bookings.filter(b => b.status === 'Returned').length,
         completed: bookings.filter(b => b.status === 'Completed').length,
-        spent: bookings.reduce((sum, b) => sum + (b.costs.finalCostPaise ?? 0), 0)
+        spent: bookings.reduce((sum, b) => sum + (b.costs?.finalCostPaise ?? 0), 0)
     };
 
     // ── Countdown state (map: bookingId → string) ─────────────────────────────
@@ -463,6 +491,7 @@ export default function BookingHistory() {
     const paymentId = searchParams.get('pay')?.toLowerCase() ?? null;
     const receiptId = paymentId === null ? searchParams.get('receipt') : null;
     const [linkedReceipt, setLinkedReceipt] = useState(null);
+    const [receiptAttempt, setReceiptAttempt] = useState(0);
     const receiptModal = receiptId === null ? cardReceipt : {
         show: true,
         ...(linkedReceipt?.id === receiptId ? linkedReceipt : { message: 'Loading receipt…' })
@@ -491,13 +520,13 @@ export default function BookingHistory() {
                 if (err.status === 401) {
                     navigate('/login', { replace: true, state: { receiptBookingId: receiptId } });
                 } else {
-                    setLinkedReceipt({ id: receiptId, message: err.message || 'Could not load the receipt.' });
+                    setLinkedReceipt({ id: receiptId, error: true, message: err.message || 'Could not load the receipt.' });
                 }
             }
         }
         loadReceipt();
         return () => { selected = false; };
-    }, [receiptId, isLoggedIn, navigate]);
+    }, [receiptId, isLoggedIn, navigate, receiptAttempt]);
     const [openingChatId, setOpeningChatId] = useState(null);
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -1354,7 +1383,14 @@ export default function BookingHistory() {
                         </svg>
                     </button>
 
-                    {receiptModal.message && <p role="status">{receiptModal.message}</p>}
+                    {receiptModal.message && (
+                        <div role="status" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                            <span>{receiptModal.message}</span>
+                            {receiptModal.error && (
+                                <button type="button" className="btn-receipt" onClick={() => setReceiptAttempt(a => a + 1)}>Retry</button>
+                            )}
+                        </div>
+                    )}
                     {receiptModal.booking && (
                         <div id="receipt-content">
                             <h3 className="modal-title">Rental Receipt</h3>

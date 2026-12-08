@@ -32,12 +32,7 @@ function RentalDetails({ conversation }) {
     }
 
     const title = details.itemTitle || booking?.listing?.title;
-    const bookingId = booking?._id ||
-        (typeof booking === 'string' ? booking : '');
-
-    const fallback = bookingId
-        ? `Booking #${bookingId.slice(-6)}`
-        : 'Rental item unavailable';
+    const fallback = 'Item unavailable';
 
     const start = details.startDate
         ? new Date(details.startDate)

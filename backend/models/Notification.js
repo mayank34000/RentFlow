@@ -17,6 +17,26 @@ const notificationSchema = new mongoose.Schema(
                 'review',
                 'confirmed',
                 'expiring',
+                'booking_request',
+                'booking_approved',
+                'booking_rejected',
+                'booking_cancelled',
+                'payment_received',
+                'payment_reminder',
+                'booking_expired',
+                'rental_ending',
+                'rental_ended',
+                'message_received',
+                'message_reply',
+                'extension_requested',
+                'extension_approved',
+                'extension_declined',
+                'return_marked',
+                'return_confirmed',
+                'dispute',
+                'premium_expiring',
+                'premium_expired',
+                'premium_renewed',
             ],
             required: true,
         },
@@ -42,10 +62,40 @@ const notificationSchema = new mongoose.Schema(
             type: Boolean,
             default: false,
         },
+
+        booking: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: 'Booking',
+        },
+
+        listing: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: 'Listing',
+        },
+
+        conversation: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: 'Conversation',
+        },
+
+        dedupeKey: {
+            type: String,
+        },
+
+        count: {
+            type: Number,
+            default: 1,
+        },
     },
     {
         timestamps: true,
     }
+);
+
+notificationSchema.index({ user: 1, read: 1, createdAt: -1 });
+notificationSchema.index(
+    { user: 1, dedupeKey: 1 },
+    { unique: true, partialFilterExpression: { dedupeKey: { $type: 'string' } } }
 );
 
 module.exports = mongoose.model('Notification', notificationSchema);

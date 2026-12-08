@@ -3,6 +3,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { apiRequest, API_URL } from './services/api';
 import { io } from 'socket.io-client';
 import { useChatMessages, useMessageDraft } from './useChatMessages';
+import { NotificationBell } from './Notifications';
 import "./styles/profile.css";
 /* ---------- Icons ---------- */
 const Icon = ({ children }) => (
@@ -192,25 +193,6 @@ const roleLabel = (role) => {
 };
 
 /* ---------- Notifications helpers ---------- */
-const POLL_NOTIFICATIONS_MS = 30000;
-
-/* Shown only if the API is not available yet. Remove once your backend is ready. */
-const SAMPLE_NOTIFICATIONS = [
-    { id: 'n1', type: 'booking', title: 'New Booking Request', text: 'You have a new booking request for Modern 2BHK Apartment.', createdAt: new Date(Date.now() - 5 * 60000).toISOString(), read: false, link: '/booking' },
-    { id: 'n2', type: 'message', title: 'New Message', text: 'Rahul Sharma sent you a message regarding Cozy Studio Apartment.', createdAt: new Date(Date.now() - 12 * 60000).toISOString(), read: false, link: '/messages' },
-    { id: 'n3', type: 'review', title: 'New Review', text: 'You received a 5 star review for Luxury Villa with Pool.', createdAt: new Date(Date.now() - 60 * 60000).toISOString(), read: false, link: '/booking-history' },
-    { id: 'n4', type: 'confirmed', title: 'Booking Confirmed', text: 'Your booking for Spacious 3BHK Flat has been confirmed.', createdAt: new Date(Date.now() - 3 * 3600000).toISOString(), read: true, link: '/booking' },
-    { id: 'n5', type: 'expiring', title: 'Listing Expiring Soon', text: 'Your listing Budget Friendly PG will expire in 3 days.', createdAt: new Date(Date.now() - 24 * 3600000).toISOString(), read: true, link: '/booking-history' },
-];
-
-const NOTIFICATION_STYLES = {
-    booking: { icon: 'calendarPlus', tone: 'red' },
-    message: { icon: 'chat', tone: 'blue' },
-    review: { icon: 'star', tone: 'amber' },
-    confirmed: { icon: 'calendarCheck', tone: 'green' },
-    expiring: { icon: 'bell', tone: 'red' },
-};
-
 const getNotifId = (n) => n?.id || n?._id;
 
 const timeAgo = (value) => {
@@ -715,11 +697,6 @@ const Profile = () => {
     const threadRef = useRef(null);
     const composerRef = useRef(null);
 
-    /* Notifications state */
-    const [notifications, setNotifications] = useState([]);
-    const [notifOpen, setNotifOpen] = useState(false);
-    const notifRef = useRef(null);
-
     const userReady = Boolean(user);
 
     /* Conversation list: load once, then poll */
@@ -872,53 +849,6 @@ if (initial || hasUnreadMessages) {
         const timer = setTimeout(() => setChatNotice(null), 4000);
         return () => clearTimeout(timer);
     }, [chatNotice]);
-
-    /* Notifications: load once, then poll */
-    useEffect(() => {
-        if (!userReady) return undefined;
-
-        let cancelled = false;
-
-        const load = async () => {
-            try {
-                // TODO: adjust the endpoint to match your backend
-                const response = await apiRequest('/api/notifications');
-                if (!cancelled) setNotifications(response.data.data || []);
-            } catch {
-                // Backend not ready: show sample data once so the UI can be tested
-                if (!cancelled) setNotifications((prev) => (prev.length ? prev : SAMPLE_NOTIFICATIONS));
-            }
-        };
-
-        load();
-        const timer = setInterval(load, POLL_NOTIFICATIONS_MS);
-
-        return () => {
-            cancelled = true;
-            clearInterval(timer);
-        };
-    }, [userReady]);
-
-    /* Close the notifications panel on outside click or Escape */
-    useEffect(() => {
-        if (!notifOpen) return undefined;
-
-        const onDown = (event) => {
-            if (notifRef.current && !notifRef.current.contains(event.target)) {
-                setNotifOpen(false);
-            }
-        };
-        const onKey = (event) => {
-            if (event.key === 'Escape') setNotifOpen(false);
-        };
-
-        document.addEventListener('mousedown', onDown);
-        document.addEventListener('keydown', onKey);
-        return () => {
-            document.removeEventListener('mousedown', onDown);
-            document.removeEventListener('keydown', onKey);
-        };
-    }, [notifOpen]);
 
     /* Apply + persist the theme; follow the OS when set to "system" */
     useEffect(() => {
@@ -1266,39 +1196,6 @@ if (initial || hasUnreadMessages) {
             setDeleteError(err.message || 'Could not delete your account.');
             setDeleting(false);
         }
-    };
-
-    /* ---------- Notification handlers ---------- */
-    const unreadNotifCount = notifications.filter((n) => !n.read).length;
-
-    const handleMarkAllRead = async () => {
-        setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
-
-        try {
-            // TODO: adjust the endpoint to match your backend
-            await apiRequest('/api/notifications/read-all', { method: 'PUT' });
-        } catch {
-            /* keep the optimistic update */
-        }
-    };
-
-    const handleNotificationClick = (notif) => {
-        const id = getNotifId(notif);
-
-        if (!notif.read) {
-            setNotifications((prev) => prev.map((n) => (getNotifId(n) === id ? { ...n, read: true } : n)));
-            // TODO: adjust the endpoint to match your backend
-            apiRequest(`/api/notifications/${id}/read`, { method: 'PUT' }).catch(() => {});
-        }
-
-        setNotifOpen(false);
-        if (notif.link) navigate(notif.link);
-    };
-
-    const handleViewAllNotifications = () => {
-        setNotifOpen(false);
-        // TODO: point this at your notifications page
-        navigate('/notifications');
     };
 
     /* ---------- Messages handlers ---------- */
@@ -2284,67 +2181,7 @@ const formatAmount = (value) => {
 
                 {/* TOP BAR */}
                 <div className="rf-topbar">
-                    <div className="rf-notif-wrap" ref={notifRef}>
-                        <button
-                            type="button"
-                            className="rf-bell"
-                            aria-label="Notifications"
-                            aria-haspopup="true"
-                            aria-expanded={notifOpen}
-                            onClick={() => setNotifOpen((prev) => !prev)}
-                        >
-                            {icons.bell}
-                            {unreadNotifCount > 0 && (
-                                <span className="rf-bell-badge">{unreadNotifCount > 9 ? '9+' : unreadNotifCount}</span>
-                            )}
-                        </button>
-
-                        {notifOpen && (
-                            <div className="rf-notif-panel" role="dialog" aria-label="Notifications">
-                                <div className="rf-notif-head">
-                                    <h3>Notifications ({unreadNotifCount})</h3>
-                                    {unreadNotifCount > 0 && (
-                                        <button type="button" onClick={handleMarkAllRead}>
-                                            Mark all as read
-                                        </button>
-                                    )}
-                                </div>
-
-                                <div className="rf-notif-list">
-                                    {notifications.length === 0 && (
-                                        <p className="rf-notif-empty">You're all caught up.</p>
-                                    )}
-
-                                    {notifications.map((notif) => {
-                                        const style = NOTIFICATION_STYLES[notif.type] || NOTIFICATION_STYLES.message;
-
-                                        return (
-                                            <button
-                                                key={getNotifId(notif)}
-                                                type="button"
-                                                className={`rf-notif-item${notif.read ? '' : ' unread'}`}
-                                                onClick={() => handleNotificationClick(notif)}
-                                            >
-                                                <span className={`rf-notif-icon rf-notif-icon--${style.tone}`}>
-                                                    {icons[style.icon]}
-                                                </span>
-                                                <span className="rf-notif-body">
-                                                    <strong>{notif.title}</strong>
-                                                    <span>{notif.text}</span>
-                                                    <time>{timeAgo(notif.createdAt)}</time>
-                                                </span>
-                                                {!notif.read && <span className="rf-notif-dot" />}
-                                            </button>
-                                        );
-                                    })}
-                                </div>
-
-                                {/* <button type="button" className="rf-notif-viewall" onClick={handleViewAllNotifications}>
-                                    View All Notifications
-                                </button> */}
-                            </div>
-                        )}
-                    </div>
+                    <NotificationBell />
 
                     <div className="rf-user-chip">
                         <div className="rf-avatar-sm">
