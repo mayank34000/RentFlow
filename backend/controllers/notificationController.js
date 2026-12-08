@@ -1,17 +1,30 @@
 const mongoose = require('mongoose');
 const Notification = require('../models/Notification');
 
+let _io = null;
+
+exports.setIo = (io) => {
+    _io = io;
+};
+
+exports.getIo = () => _io;
+
 /*
  * GET /api/notifications
- * Get notifications for the logged-in user
+ * Get notifications for the logged-in user (?limit=20, max 50, ?unreadOnly=true)
  */
 exports.getMyNotifications = async (req, res) => {
     try {
-        const notifications = await Notification.find({
-            user: req.user._id,
-        })
+        const parsedLimit = parseInt(req.query.limit, 10);
+        const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 50) : 20;
+        const filter = { user: req.user._id };
+        if (req.query.unreadOnly === 'true') {
+            filter.read = false;
+        }
+
+        const notifications = await Notification.find(filter)
             .sort({ createdAt: -1 })
-            .limit(50)
+            .limit(limit)
             .lean();
 
         return res.status(200).json({
@@ -24,6 +37,31 @@ exports.getMyNotifications = async (req, res) => {
         return res.status(500).json({
             success: false,
             message: 'Unable to load notifications.',
+        });
+    }
+};
+
+/*
+ * GET /api/notifications/unread-count
+ * Get unread notification count for the logged-in user
+ */
+exports.getUnreadCount = async (req, res) => {
+    try {
+        const count = await Notification.countDocuments({
+            user: req.user._id,
+            read: false,
+        });
+
+        return res.status(200).json({
+            success: true,
+            count,
+        });
+    } catch (err) {
+        console.error('[Notifications] Unread count error:', err);
+
+        return res.status(500).json({
+            success: false,
+            message: 'Unable to load unread count.',
         });
     }
 };
@@ -110,8 +148,55 @@ exports.markRead = async (req, res) => {
 
 
 /*
+ * Helper to mark all unread notifications for a conversation as read.
+ * Safe to call from REST or socket handlers; never throws.
+ */
+exports.markConversationNotificationsRead = async (userId, conversationId) => {
+    try {
+        if (!userId || !conversationId) return;
+        await Notification.updateMany(
+            { user: userId, conversation: conversationId, read: false },
+            { $set: { read: true } }
+        );
+    } catch (err) {
+        console.error('[Notifications] Mark conversation read error:', err);
+    }
+};
+
+/*
+ * PUT /api/notifications/read-conversation/:conversationId
+ * Mark all notifications for a conversation as read
+ */
+exports.markConversationRead = async (req, res) => {
+    try {
+        const { conversationId } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(conversationId)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid conversation ID.',
+            });
+        }
+
+        await exports.markConversationNotificationsRead(req.user._id, conversationId);
+
+        return res.status(200).json({
+            success: true,
+            message: 'Conversation notifications marked as read.',
+        });
+    } catch (err) {
+        console.error('[Notifications] Mark conversation read endpoint error:', err);
+
+        return res.status(500).json({
+            success: false,
+            message: 'Unable to mark conversation notifications as read.',
+        });
+    }
+};
+
+/*
  * Helper used by other backend controllers
- * to create a notification.
+ * to create a notification. Idempotent when dedupeKey is provided.
+ * Never throws to callers.
  */
 exports.createNotification = async ({
     userId,
@@ -119,21 +204,59 @@ exports.createNotification = async ({
     title,
     text,
     link = '',
-}) => {
+    booking,
+    listing,
+    conversation,
+    dedupeKey,
+} = {}) => {
     try {
         if (!userId || !type || !title || !text) {
-            throw new Error('Missing notification fields.');
+            console.error('[Notifications] Create skipped: missing required fields.', { userId, type, title });
+            return null;
         }
 
-        return await Notification.create({
+        const docFields = {
             user: userId,
             type,
             title,
             text,
             link,
-        });
+            read: false,
+            count: 1,
+        };
+        if (booking) docFields.booking = booking;
+        if (listing) docFields.listing = listing;
+        if (conversation) docFields.conversation = conversation;
+        if (typeof dedupeKey === 'string' && dedupeKey.length > 0) {
+            docFields.dedupeKey = dedupeKey;
+        }
+
+        if (docFields.dedupeKey) {
+            const result = await Notification.updateOne(
+                { user: userId, dedupeKey: docFields.dedupeKey },
+                { $setOnInsert: docFields },
+                { upsert: true }
+            );
+
+            if (!result.upsertedCount) {
+                return null;
+            }
+
+            const inserted = await Notification.findById(result.upsertedId).lean();
+            if (inserted && _io) {
+                _io.to(`user:${String(userId)}`).emit('notification', inserted);
+            }
+            return inserted;
+        }
+
+        const created = await Notification.create(docFields);
+        const plain = created.toObject();
+        if (_io) {
+            _io.to(`user:${String(userId)}`).emit('notification', plain);
+        }
+        return plain;
     } catch (err) {
         console.error('[Notifications] Create error:', err);
-        throw err;
+        return null;
     }
 };

@@ -122,6 +122,8 @@ exports.markConversationRead = async (req, res) => {
             }
         );
 
+        await require('./notificationController').markConversationNotificationsRead(req.user._id, conversationId);
+
         return res.status(200).json({
             success: true,
             message: 'Conversation marked as read.'

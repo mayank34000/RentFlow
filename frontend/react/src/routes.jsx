@@ -1,4 +1,11 @@
 import React from 'react';
+import { Navigate } from 'react-router-dom';
+import { isLoggedIn } from './services/api';
+import Notifications from './Notifications';
+
+function ProtectedRoute({ children }) {
+  return isLoggedIn() ? children : <Navigate to="/login" replace />;
+}
 import AdminDashboard from './AdminDashboard';
 import Analytics from './Analytics';
 import Feedback from './Feedback';
@@ -64,6 +71,12 @@ const routes = [
   // ==========================================
   // COMMON / FALLBACK
   // ==========================================
+  {
+    path: '/notifications',
+    element: <ProtectedRoute><Notifications /></ProtectedRoute>,
+    owner: 'Common',
+    title: 'Notifications',
+  },
   { path: '*', element: <div style={{ padding: '2rem', textAlign: 'center' }}><h2>404 - Not Found</h2></div>, owner: 'Common', title: 'Not Found' }
 ];
 

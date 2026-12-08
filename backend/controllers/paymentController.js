@@ -150,6 +150,20 @@ exports.payWithWallet = async (req, res) => {
         user.premiumUntil = calculateNewPremiumDate(user);
         await user.save();
 
+        try {
+            const expiryISO = new Date(user.premiumUntil).toISOString();
+            await require('./notificationController').createNotification({
+                userId: user._id,
+                type: 'premium_renewed',
+                title: 'Premium renewed',
+                text: `Your RentFlow Pro membership is active until ${new Date(user.premiumUntil).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}.`,
+                link: '/premium',
+                dedupeKey: `premium_renewed:${user._id}:${expiryISO}`,
+            });
+        } catch (notifErr) {
+            console.error('[Notifications] payPremiumWithWallet notify error:', notifErr);
+        }
+
         return res.status(200).json({
             success: true,
             message: 'Payment successful! Welcome to RentFlow Premium.',
@@ -380,6 +394,20 @@ exports.verifyPayment = async (req, res) => {
             user.premiumUntil = calculateNewPremiumDate(user);
             user.razorpayPaymentId = razorpay_payment_id;
             await user.save();
+        }
+
+        try {
+            const expiryISO = new Date(user.premiumUntil).toISOString();
+            await require('./notificationController').createNotification({
+                userId: user._id,
+                type: 'premium_renewed',
+                title: 'Premium renewed',
+                text: `Your RentFlow Pro membership is active until ${new Date(user.premiumUntil).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}.`,
+                link: '/premium',
+                dedupeKey: `premium_renewed:${user._id}:${expiryISO}`,
+            });
+        } catch (notifErr) {
+            console.error('[Notifications] verifyPremiumPayment notify error:', notifErr);
         }
 
         const finalWallet = await Wallet.findById(wallet._id);

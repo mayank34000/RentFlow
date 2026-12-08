@@ -517,6 +517,11 @@ module.exports = function (io) {
                         });
                 }
 
+                await require('../controllers/notificationController').markConversationNotificationsRead(
+                    socket.user._id,
+                    conversationId
+                );
+
                 return cb({
                     success: true,
                     conversationId,
