@@ -12,7 +12,7 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { Server } = require('socket.io');
 const clientPath = require.resolve('socket.io-client', {
-    paths: [__dirname, path.resolve(__dirname, '../../frontend/react')]
+    paths: [__dirname, path.resolve(__dirname, '../../CE3')]
 });
 const { io: connect } = require(clientPath);
 const authRoutes = require('../routes/auth');

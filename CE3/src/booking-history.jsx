@@ -1,7 +1,7 @@
-import { formatCost, costRows, renderReceipt } from '../../../backend/utils/receiptPdf.mjs';
+import { formatCost, costRows, renderReceipt } from './utils/receiptPdf.mjs';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import '../../css/index.css';
+import './styles/index.css';
 import './styles/booking-history.css';
 import { useTheme, useScrollHide } from './useNavbarBehavior';
 import { apiRequest, getBookingPaymentQuote, payBookingWithWallet, createBookingPaymentOrder, verifyBookingPayment, API_URL } from './services/api';
@@ -964,7 +964,7 @@ export default function BookingHistory() {
     return (
         <>
             <video className="bg-video" autoPlay muted loop playsInline>
-                <source src="../../assets/video.mp4" type="video/mp4" />
+                <source src="/assets/video.mp4" type="video/mp4" />
             </video>
             <div className="overlay" />
 

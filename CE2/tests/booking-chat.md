@@ -5,7 +5,7 @@
 With a local MongoDB server running and the backend dependencies installed, run the following from the repository root.
 
 ```sh
-npm --prefix backend run test:chat
+npm --prefix CE2 run test:chat
 ```
 
 The test starts a loopback HTTP and Socket.IO server. It creates a uniquely named MongoDB database for each run and removes it afterward. Set `CHAT_TEST_MONGO_URI` if your test MongoDB server uses a different address. The test covers both booking participants, repeat opening, message IDs across both transports, retrying a saved reply, switching rooms, joining again after a disconnect, and persisted history.

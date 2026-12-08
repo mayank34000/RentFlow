@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTheme, useScrollHide } from './useNavbarBehavior';
-import '../../css/index.css';
+import './styles/index.css';
 import './styles/booking.css';
 import { getListings, getAuthHeaders, getAuthUser,API_URL } from './services/api';
 import Navbar from './components/Navbar';

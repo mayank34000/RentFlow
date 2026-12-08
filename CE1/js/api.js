@@ -5,7 +5,8 @@
    Usage: import via <script src="../js/api.js"></script>
    ============================================================ */
 
-const API_BASE = 'http://localhost:5000/api';
+// A JWT session can use the separately running MVC API. CE1 sessions use browser storage.
+const API_BASE = 'http://localhost:5002/api';
 
 /**
  * Makes an authenticated fetch request to the RentFlow backend.
@@ -17,6 +18,10 @@ const API_BASE = 'http://localhost:5000/api';
  */
 async function apiRequest(path, options = {}) {
   const token = localStorage.getItem('rf_token');
+
+  if (!token) {
+    return localPageRequest(path, options.method || 'GET', options.body ? JSON.parse(options.body) : {});
+  }
 
   const headers = {
     'Content-Type': 'application/json',
@@ -92,7 +97,8 @@ function clearAuthSession() {
 /** Get the currently logged-in user object (from localStorage) */
 function getAuthUser() {
   try {
-    return JSON.parse(localStorage.getItem('rf_user')) || null;
+    if (localStorage.getItem('rf_token')) return JSON.parse(localStorage.getItem('rf_user')) || null;
+    return localStorage.getItem('isLoggedIn') === 'true' ? getLoggedInUser() : null;
   } catch {
     return null;
   }
@@ -100,7 +106,7 @@ function getAuthUser() {
 
 /** Check whether a user is currently logged in (has a token) */
 function isLoggedIn() {
-  return !!localStorage.getItem('rf_token');
+  return !!localStorage.getItem('rf_token') || !!getAuthUser();
 }
 
 // Expose as a global so all frontend pages can access it via window.RentFlowAPI
