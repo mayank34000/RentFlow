@@ -5,6 +5,7 @@ const Conversation = require('../models/Conversation');
 const Message = require('../models/Message');
 const Booking = require('../models/Booking');
 const Listing = require('../models/Listing');
+const Report = require('../models/Report');
 const saveChatMessage = require('../utils/saveChatMessage');
 
 exports.getOrCreateConversation = async (req, res) => {
@@ -518,7 +519,7 @@ return res.status(200).json({
 exports.reportConversation = async (req, res) => {
     try {
         const conversationId = req.params.id;
-        const { reason } = req.body;
+        const reason = req.body?.reason;
 
         if (
             typeof conversationId !== 'string' ||
@@ -537,6 +538,14 @@ exports.reportConversation = async (req, res) => {
             });
         }
 
+        const trimmedReason = reason.trim();
+        if (trimmedReason.length > 1000) {
+            return res.status(400).json({
+                success: false,
+                message: 'Report reason cannot exceed 1000 characters.'
+            });
+        }
+
         const conversation = await Conversation.findById(conversationId);
 
         if (!conversation) {
@@ -546,7 +555,7 @@ exports.reportConversation = async (req, res) => {
             });
         }
 
-        const userId = String(req.user._id);
+        const userId = String(req.user._id || req.user.id);
 
         if (
             !conversation.participants.some(
@@ -559,17 +568,50 @@ exports.reportConversation = async (req, res) => {
             });
         }
 
-        console.log('[Chat] User report:', {
-            conversationId,
-            reportedBy: userId,
-            reason: reason.trim()
+        const report = await Report.create({
+            reporter: userId,
+            conversation: conversation._id,
+            booking: conversation.booking || null,
+            reason: trimmedReason,
+            status: 'open'
         });
+
+        const io = req.app.get('io');
+        if (io && typeof io.to === 'function') {
+            try {
+                io.to('admin:reports').emit('chat_report_created', {
+                    reportId: String(report._id),
+                    status: report.status,
+                    createdAt: report.createdAt.toISOString()
+                });
+            } catch (_) {
+                // Report persistence must succeed even if socket delivery is unavailable.
+            }
+        }
 
         return res.status(201).json({
             success: true,
-            message: 'Report submitted successfully.'
+            message: 'Report submitted successfully.',
+            report: {
+                _id: report._id,
+                reporter: report.reporter,
+                conversation: report.conversation,
+                booking: report.booking,
+                reason: report.reason,
+                status: report.status,
+                createdAt: report.createdAt,
+                reviewedBy: report.reviewedBy,
+                resolvedAt: report.resolvedAt
+            }
         });
     } catch (err) {
+        if (err.code === 11000) {
+            return res.status(409).json({
+                success: false,
+                message: 'You have already reported this conversation.'
+            });
+        }
+
         return res.status(500).json({
             success: false,
             message: 'Internal server error'
