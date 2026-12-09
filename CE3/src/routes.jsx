@@ -23,7 +23,7 @@ import CreateListing from './CreateListing';
 import EditListing from './EditListing';
 import Premium from './Premium';
 import About from './About';
-import UpcomingFeatures from './UpcomingFeatures';
+import Policy from './Policy';
 import WalletPage from './WalletPage';
 
 const routes = [
@@ -56,8 +56,7 @@ const routes = [
   { path: '/edit-listing/:id', element: <EditListing />, owner: 'Madhav', title: 'Edit Listing' },
   { path: '/premium', element: <Premium />, owner: 'Madhav', title: 'Premium' },
   { path: '/about', element: <About />, owner: 'Madhav', title: 'About' },
-  { path: '/policy', element: <div style={{ padding: '2rem', textAlign: 'center' }}><h2>Policy</h2><p>Owner: Madhav</p></div>, owner: 'Madhav', title: 'Policy' },
-  { path: '/upcoming-features', element: <UpcomingFeatures />, owner: 'Madhav', title: 'Upcoming Features' },
+  { path: '/policy', element: <Policy />, owner: 'Madhav', title: 'Privacy Policy' },
   { path: '/wallet', element: <WalletPage />, owner: 'Madhav', title: 'Wallet' },
 
   // ==========================================

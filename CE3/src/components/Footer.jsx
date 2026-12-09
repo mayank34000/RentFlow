@@ -15,7 +15,6 @@ const FOOTER_LINKS_DATA = {
     ],
     company: [
         { label: 'About Us', href: '/about' },
-        { label: 'Upcoming Features', href: '/upcoming-features' },
         { label: 'Contact & FAQ', href: '/contact' },
         { label: 'Feedback', href: '/feedback' },
         { label: 'Privacy Policy', href: '/policy' },

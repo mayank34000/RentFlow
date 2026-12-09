@@ -957,7 +957,7 @@ function Testimonials() {
         <span className="home-dot-eyebrow">• LATEST NEWS &amp; REVIEWS</span>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', flexWrap: 'wrap', gap: '1rem' }}>
           <h2 className="home-section-title" style={{ margin: 0 }}>What's new across RentFlow</h2>
-          <Link to="/upcoming-features" className="home-view-all-btn">
+          <Link to="/feedback" className="home-view-all-btn">
             View All
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
               <path d="M5 12h14M12 5l7 7-7 7" />
@@ -991,32 +991,6 @@ function Testimonials() {
   );
 }
 
-function UpcomingTeaser() {
-  return (
-    <section className="home-section" style={{ paddingTop: 0 }}>
-      <Link
-        to="/upcoming-features"
-        className="home-teaser-card"
-      >
-        <p className="home-eyebrow home-teaser-eyebrow">• THE FUTURE</p>
-        <h2 className="home-section-title home-teaser-title">
-          Exciting New Features Are Coming
-        </h2>
-        <p className="home-teaser-desc">
-          We are continuously pushing the boundaries of what a rental platform can be. Click here to get a sneak peek at what we're building next.
-        </p>
-        <div className="home-teaser-btn">
-          View Upcoming Features
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M5 12h14M12 5l7 7-7 7" />
-          </svg>
-        </div>
-      </Link>
-    </section>
-  );
-}
-
-
 // ============================================================================
 // 4. MAIN HOMEPAGE COMPONENT (DEFAULT EXPORT)
 // ============================================================================
@@ -1042,7 +1016,6 @@ export default function HomePage() {
         <FeatureGrid />
         <HowItWorks />
         <Testimonials />
-        <UpcomingTeaser />
       </main>
       <Footer />
     </div>
