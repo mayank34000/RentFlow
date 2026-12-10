@@ -1,6 +1,11 @@
-RentFlow
+# RentFlow
 
-🌐 Backend (live): https://rentflow-backend-k7lx.onrender.com
+**Live Deployments**
+
+- 🌐 **Frontend:** https://rentflow-two-murex.vercel.app/
+- ⚙️ **Backend API:** https://rentflow-backend-k7lx.onrender.com
+
+---
 
 RentFlow is a full-stack peer-to-peer rental marketplace. Owners list items, renters book them for a date range and pay online (Razorpay or in-app wallet), both sides chat in real time, and items are returned with photo proof. Administrators get a dashboard for moderation, reports and platform analytics.
 
